@@ -24,11 +24,13 @@ export function FinanzasOcQueue({ proyectoId }: { proyectoId: string }) {
   const ordenes = data?.ordenes ?? [];
 
   const porAprobar = useMemo(() => ordenes.filter((o) => o.estado === 'pendiente_aprobacion'), [ordenes]);
+  // el pago sale de los movimientos (lib/pagoOc.ts): una OC pagada desde Tesorería ya no se
+  // queda aquí, y un pago anulado la devuelve a la cola sola.
   const porPagar = useMemo(
-    () => ordenes.filter((o) => ['aprobada', 'emitida', 'en_transito', 'entregada'].includes(o.estado) && o.estadoPago !== 'pagada'),
+    () => ordenes.filter((o) => ['aprobada', 'emitida', 'en_transito', 'entregada'].includes(o.estado) && (o.pago ? o.pago.saldo > 0.005 : o.estadoPago !== 'pagada')),
     [ordenes],
   );
-  const pagadas = useMemo(() => ordenes.filter((o) => o.estadoPago === 'pagada'), [ordenes]);
+  const pagadas = useMemo(() => ordenes.filter((o) => (o.pago ? o.pago.estadoPago === 'pagada' : o.estadoPago === 'pagada')), [ordenes]);
 
   const aprobar = useMutation({
     mutationFn: (id: string) => api.logistica.aprobarOc(id, {}),
@@ -39,7 +41,7 @@ export function FinanzasOcQueue({ proyectoId }: { proyectoId: string }) {
 
   return (
     <div className="space-y-5">
-      <p className="text-[11.5px] text-ink-4">Aprobar genera el PDF oficial. Pagar registra el comprobante y la salida de caja.</p>
+      <p className="text-[11.5px] text-ink-4">Aprobar genera el PDF oficial. Pagar registra el comprobante y la salida de caja. El estado de pago sale de los movimientos: también puedes pagarla desde Tesorería (Registrar movimiento → Pago).</p>
 
       {/* Por aprobar */}
       <Section title="Por aprobar" count={porAprobar.length} tone="amber">
@@ -101,7 +103,12 @@ function Tabla({ rows, onVer, accion }: { rows: OcRow[]; onVer: (id: string) => 
               <td className="px-3 py-1.5 font-mono text-[11px] text-primary font-semibold">{o.numero}{o.concepto === 'SERVICIO' && <span className="ml-1 text-[9px] text-ink-4">OS</span>}</td>
               <td className="px-3 py-1.5 text-[11.5px] max-w-[180px] truncate">{o.proveedor?.razonSocial ?? '—'}</td>
               <td className="px-3 py-1.5 font-mono text-[10.5px] text-ink-3">{o.proyecto?.codigo ?? 'Oficina'}</td>
-              <td className="px-3 py-1.5 text-right font-mono text-[11px] tabular-nums font-semibold">{fmtPEN(Number(o.total))}</td>
+              <td className="px-3 py-1.5 text-right font-mono text-[11px] tabular-nums font-semibold">
+                {fmtPEN(Number(o.total))}
+                {o.pago?.estadoPago === 'parcial' && (
+                  <div className="text-[9.5px] font-normal text-amber-600">parcial · falta {fmtPEN(o.pago.saldo)}</div>
+                )}
+              </td>
               <td className="px-3 py-1.5">{o.cotizacionNasPath ? <span className="text-[10px] text-emerald-600">✓</span> : <span className="text-[10px] text-ink-4">—</span>}</td>
               <td className="px-3 py-1.5">
                 <div className="flex items-center justify-end gap-1.5">
@@ -122,11 +129,15 @@ function PagarModal({ oc, onClose, onDone }: { oc: OcRow; onClose: () => void; o
   const [file, setFile] = useState<File | null>(null);
   const [fecha, setFecha] = useState(new Date().toISOString().slice(0, 10));
   const [cuentaId, setCuentaId] = useState('');
+  const porPagar = oc.pago ? oc.pago.saldo : Number(oc.montoNetoPagar ?? oc.total);
+  const [monto, setMonto] = useState(String(porPagar));
   const [err, setErr] = useState<string | null>(null);
+  const montoNum = parseFloat(monto) || 0;
+  const parcial = montoNum > 0 && montoNum < porPagar - 0.005;
   const cuentasQ = useQuery({ queryKey: ['cuentas'], queryFn: () => api.finanzas.listCuentas(), staleTime: 5 * 60 * 1000 });
   const cuentas = cuentasQ.data?.cuentas ?? [];
   const pagar = useMutation({
-    mutationFn: () => api.logistica.pagarOc(oc.id, file!, { pagadoPorEmail: email, fechaPago: fecha, cuentaId }),
+    mutationFn: () => api.logistica.pagarOc(oc.id, file!, { pagadoPorEmail: email, fechaPago: fecha, cuentaId, monto: montoNum }),
     onSuccess: onDone,
     onError: (e: Error) => setErr(e.message),
   });
@@ -134,12 +145,21 @@ function PagarModal({ oc, onClose, onDone }: { oc: OcRow; onClose: () => void; o
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 sm:p-6" onClick={(e) => e.target === e.currentTarget && onClose()}>
       <div className="w-full max-w-md max-h-[85vh] overflow-y-auto rounded-xl border border-line bg-bg-elev p-5 shadow-xl" onClick={(e) => e.stopPropagation()}>
         <h3 className="text-[15px] font-semibold mb-1">Registrar pago · {oc.numero}</h3>
-        <p className="text-[11.5px] text-ink-3 mb-3">{oc.proveedor?.razonSocial} · {fmtPEN(Number(oc.montoNetoPagar ?? oc.total))}</p>
+        <p className="text-[11.5px] text-ink-3 mb-3">
+          {oc.proveedor?.razonSocial} · {fmtPEN(oc.pago ? oc.pago.saldo : Number(oc.montoNetoPagar ?? oc.total))}
+          {oc.pago && oc.pago.pagado > 0.005 && <span className="text-amber-600"> · ya pagado {fmtPEN(oc.pago.pagado)}</span>}
+        </p>
         <div className="space-y-3">
           <label className="block">
             <span className="text-[10.5px] font-mono uppercase tracking-wider text-ink-4">Comprobante de pago (captura/PDF) *</span>
             <input type="file" accept=".pdf,.jpg,.jpeg,.png,.webp" onChange={(e) => setFile(e.target.files?.[0] ?? null)}
               className="mt-1 block w-full text-[11.5px] text-ink-3 file:mr-3 file:h-8 file:rounded-md file:border-0 file:bg-primary file:px-3 file:text-[11.5px] file:font-medium file:text-primary-foreground hover:file:opacity-90" />
+          </label>
+          <label className="block">
+            <span className="text-[10.5px] font-mono uppercase tracking-wider text-ink-4">Importe a pagar *</span>
+            <input type="number" step="0.01" value={monto} onChange={(e) => setMonto(e.target.value)}
+              className="mt-1 h-8 px-2 rounded-md border border-line bg-bg-elev text-[12px] w-full font-mono" />
+            {parcial && <span className="mt-0.5 block text-[10px] text-amber-600">Pago parcial · la OC queda con saldo {fmtPEN(porPagar - montoNum)} y vuelve a la cola.</span>}
           </label>
           <label className="block">
             <span className="text-[10.5px] font-mono uppercase tracking-wider text-ink-4">Fecha de pago</span>
@@ -152,11 +172,11 @@ function PagarModal({ oc, onClose, onDone }: { oc: OcRow; onClose: () => void; o
               {cuentas.map((c) => <option key={c.id} value={c.id}>{c.descripcion ?? c.codigo}{c.banco ? ` · ${c.banco}` : ''}</option>)}
             </select>
           </label>
-          <p className="text-[10.5px] text-ink-4">Se guarda el comprobante y se registra el gasto con su salida de caja.</p>
+          <p className="text-[10.5px] text-ink-4">Se guarda el comprobante y se registra el gasto con su cuenta por pagar y la salida de caja.</p>
           {err && <div className="text-[11px] text-destructive">{err}</div>}
           <div className="flex justify-end gap-2 pt-1">
             <button onClick={onClose} className="h-8 px-3 rounded-md border border-line text-[12px] hover:bg-bg-sunken">Cancelar</button>
-            <button disabled={!file || !cuentaId || pagar.isPending} onClick={() => pagar.mutate()} className="h-8 px-3 rounded-md bg-primary text-primary-foreground text-[12px] font-medium disabled:opacity-50 inline-flex items-center gap-1.5">
+            <button disabled={!file || !cuentaId || !(montoNum > 0) || pagar.isPending} onClick={() => pagar.mutate()} className="h-8 px-3 rounded-md bg-primary text-primary-foreground text-[12px] font-medium disabled:opacity-50 inline-flex items-center gap-1.5">
               {pagar.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Wallet className="h-3.5 w-3.5" />} Registrar pago
             </button>
           </div>

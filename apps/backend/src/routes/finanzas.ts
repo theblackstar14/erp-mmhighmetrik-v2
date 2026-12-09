@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { db, schema } from '@erp/db';
 import { and, asc, desc, eq, gte, inArray, isNull, lte, sql } from 'drizzle-orm';
 import { Router } from 'express';
+import multer from 'multer';
 import { z } from 'zod';
 import { requireAuth } from '../middleware/auth.js';
 import { periodoCerradoDeFecha } from '../lib/periodos.js';
@@ -10,6 +11,10 @@ import { resolverClase } from '../lib/clasificacion.js';
 import { extrasCompraSchema, registrarCompra } from '../lib/compras.js';
 import { DocumentoError, anularAplicacionesDe, aplicar, aplicarPagoAOrigen } from '../lib/documentosPendientes.js';
 import { registrarVenta, ventaSchema } from '../lib/ventas.js';
+import { aging as agingSubMayor, diasVencido, documentosAbiertos, saldoPorOrigen } from '../lib/saldosTerceros.js';
+import { listarDocumentos, registrarDocumento } from '../lib/documentoAdjunto.js';
+import { nasDownload } from '../lib/nas.js';
+import { aplicarPagoOcACxP, sincronizarPagoOc } from '../lib/pagoOc.js';
 
 const router = Router();
 router.use(requireAuth);
@@ -22,6 +27,27 @@ async function bloqueoPeriodo(fecha: string, res: import('express').Response): P
 }
 
 const dec = (n?: number | null) => (n == null ? '0' : n.toFixed(2));
+
+/**
+ * Una caja no puede quedar en rojo: es plata física, y si el saldo baja de cero es que falta
+ * registrar la entrega o sobra un gasto. Pasó de verdad (Caja Chica Oficina quedó en −S/ 800
+ * sin que nada avisara). Solo aplica a cuentas de tipo caja; un banco sí puede sobregirarse.
+ * Devuelve el mensaje de error, o null si la salida es viable.
+ */
+async function errorCajaEnRojo(cuentaId: string | null | undefined, tipoMovimiento: string, monto: number): Promise<string | null> {
+  if (!cuentaId || tipoMovimiento !== 'Egreso' || !(monto > 0)) return null;
+  const [cuenta] = await db.select().from(schema.cuentasBancarias).where(eq(schema.cuentasBancarias.id, cuentaId)).limit(1);
+  if (!cuenta || cuenta.tipo !== 'caja') return null;
+  const movs = await db.select({ tipo: schema.movimientos.tipoMovimiento, monto: schema.movimientos.monto })
+    .from(schema.movimientos)
+    .where(and(eq(schema.movimientos.cuentaId, cuentaId), eq(schema.movimientos.anulado, false)));
+  const saldo = movs.reduce((s, m) => s + (m.tipo === 'Ingreso' ? Number(m.monto) : -Number(m.monto)), 0);
+  if (saldo - monto < -0.005) {
+    const nombre = cuenta.descripcion ?? cuenta.codigo;
+    return `"${nombre}" tiene S/ ${saldo.toFixed(2)} y este egreso es de S/ ${monto.toFixed(2)}: la caja quedaría en rojo. Registra primero la entrega de dinero a la caja.`;
+  }
+  return null;
+}
 
 // helper · enriquece con código de proyecto (para vistas globales)
 async function proyectoMap() {
@@ -40,31 +66,151 @@ const cuentaSchema = z.object({
   banco: z.string().optional().nullable(),
   moneda: z.string().default('PEN'),
   descripcion: z.string().optional().nullable(),
+  tipo: z.enum(['banco', 'caja', 'detracciones']).default('banco'),
+  cuentaContable: z.string().max(10).optional().nullable(),
 });
+
+// El 104x es el rango de CUENTAS CORRIENTES EN BANCOS. Una caja mapeada ahí entra al saldo de
+// bancos del 104x y al "saldo libro" de la conciliación bancaria, que compara contra el extracto
+// de un banco donde esa plata no está. Pasó de verdad: una caja chica colgaba de 10451.
+function errorCuentaDeTesoreria(tipo: string, cuentaContable?: string | null): string | null {
+  const cc = (cuentaContable ?? '').trim();
+  if (!cc) return null;
+  if (tipo === 'caja' && cc.startsWith('104')) {
+    return `Una cuenta de tipo caja no puede colgar del 104x (${cc}): ese rango es de cuentas corrientes en bancos y la conciliación bancaria lo compara contra el extracto. Usa la cuenta de caja/fondo fijo o de entregas a rendir que corresponda (p.ej. 1413).`;
+  }
+  if (tipo === 'banco' && !cc.startsWith('104')) {
+    return `Una cuenta bancaria debería colgar del 104x; ${cc} no lo es. Si es caja o fondo restringido, cambia el tipo de la cuenta.`;
+  }
+  return null;
+}
 router.post('/cuentas-bancarias', async (req, res) => {
   const parse = cuentaSchema.safeParse(req.body);
   if (!parse.success) return res.status(400).json({ error: parse.error.flatten() });
+  { const e = errorCuentaDeTesoreria(parse.data.tipo, parse.data.cuentaContable); if (e) return res.status(400).json({ error: e }); }
   const [cuenta] = await db.insert(schema.cuentasBancarias).values({
     codigo: parse.data.codigo,
     banco: parse.data.banco ?? null,
     moneda: parse.data.moneda ?? 'PEN',
     descripcion: parse.data.descripcion ?? null,
+    tipo: parse.data.tipo,
+    cuentaContable: parse.data.cuentaContable?.trim() || null,
   }).returning();
+  await audit(req, { action: 'create', entityType: 'cuenta_bancaria', entityId: cuenta!.id, after: { codigo: cuenta!.codigo, tipo: cuenta!.tipo, cuentaContable: cuenta!.cuentaContable } });
   res.json({ cuenta });
 });
 // PATCH · F3 · asignar sub-cuenta PCGE 104x (+ editar banco/descripción) · prerequisito del flip
 router.patch('/cuentas-bancarias/:id', async (req, res) => {
-  const b = req.body as { cuentaContable?: string | null; banco?: string | null; descripcion?: string | null };
+  const b = req.body as { cuentaContable?: string | null; banco?: string | null; descripcion?: string | null; tipo?: string };
   const set: Record<string, string | null> = {};
   if ('cuentaContable' in b) set.cuentaContable = b.cuentaContable?.trim() || null;
   if ('banco' in b) set.banco = b.banco ?? null;
   if ('descripcion' in b) set.descripcion = b.descripcion ?? null;
+  if (b.tipo && ['banco', 'caja', 'detracciones'].includes(b.tipo)) set.tipo = b.tipo;
   if (Object.keys(set).length === 0) return res.status(400).json({ error: 'nada que actualizar' });
   const [prev] = await db.select().from(schema.cuentasBancarias).where(eq(schema.cuentasBancarias.id, String(req.params.id)));
+  if (!prev) return res.status(404).json({ error: 'Cuenta no encontrada' });
+  {
+    const e = errorCuentaDeTesoreria(set.tipo ?? prev.tipo, 'cuentaContable' in set ? set.cuentaContable : prev.cuentaContable);
+    if (e) return res.status(400).json({ error: e });
+  }
   const [cuenta] = await db.update(schema.cuentasBancarias).set(set).where(eq(schema.cuentasBancarias.id, String(req.params.id))).returning();
   if (!cuenta) return res.status(404).json({ error: 'Cuenta no encontrada' });
   await audit(req, { action: 'update_104x', entityType: 'cuenta_bancaria', entityId: cuenta.id, before: { cuentaContable: prev?.cuentaContable, banco: prev?.banco }, after: set });
   res.json({ cuenta });
+});
+
+// ── Tablero de la contadora · los 4 cortes que deciden trabajo, en una sola lectura ──────
+// Nada nuevo se calcula aquí: aging y proyección salen del sub-mayor (lib/saldosTerceros), la
+// conciliación de extracto_lineas y el gasto de las compras del periodo. Cada serie trae los
+// documentos detrás, porque un gráfico del que no puedes bajar al comprobante es decoración.
+router.get('/tablero', async (req, res) => {
+  const periodo = /^\d{4}-\d{2}$/.test(String(req.query.periodo ?? '')) ? String(req.query.periodo) : new Date().toISOString().slice(0, 7);
+  const [ay, mo] = periodo.split('-').map(Number) as [number, number];
+  const fin = (y: number, m: number) => new Date(y, m, 0).getDate();
+  const desde = `${periodo}-01`;
+  const hasta = `${periodo}-${String(fin(ay, mo)).padStart(2, '0')}`;
+  const prevY = mo === 1 ? ay - 1 : ay;
+  const prevM = mo === 1 ? 12 : mo - 1;
+  const periodoPrev = `${prevY}-${String(prevM).padStart(2, '0')}`;
+  const r2 = (n: number) => Math.round(n * 100) / 100;
+  const hoy = new Date().toISOString().slice(0, 10);
+  const enDias = (v: string | null, d: number) => v != null && v <= new Date(Date.now() + d * 86400000).toISOString().slice(0, 10);
+
+  const docs = await documentosAbiertos(db);
+  const pm = await proyectoMap();
+  const tramo = (venc: string | null): 'corriente' | 'v30' | 'v60' | 'mas60' => {
+    if (venc == null || venc >= hoy) return 'corriente';
+    const d = Math.round((Date.now() - new Date(`${venc}T00:00:00Z`).getTime()) / 86400000);
+    return d <= 30 ? 'v30' : d <= 60 ? 'v60' : 'mas60';
+  };
+  const ladoAging = (tipo: 'cxc' | 'cxp') => {
+    const rows = docs.filter((d) => d.tipo === tipo);
+    const items = rows.map((d) => ({
+      id: d.id, tercero: d.terceroRazon ?? d.terceroRuc ?? '—',
+      doc: [d.docSerie, d.docNumero].filter(Boolean).join('-') || 's/n',
+      obra: d.obraId ? pm.get(d.obraId)?.codigo ?? null : null,
+      venc: d.fechaVenc, saldo: r2(Number(d.saldo)), tramo: tramo(d.fechaVenc),
+      dias: diasVencido(d.fechaVenc),
+    })).sort((a, b) => b.dias - a.dias || b.saldo - a.saldo);
+    const suma = (t: string) => r2(items.filter((i) => i.tramo === t).reduce((s, i) => s + i.saldo, 0));
+    return { corriente: suma('corriente'), v30: suma('v30'), v60: suma('v60'), mas60: suma('mas60'), total: r2(items.reduce((s, i) => s + i.saldo, 0)), items };
+  };
+
+  // Proyección: saldo de tesorería hoy + cobros − pagos que vencen en la ventana
+  const cuentas = await db.select().from(schema.cuentasBancarias);
+  const movs = await db.select({ cuentaId: schema.movimientos.cuentaId, tipo: schema.movimientos.tipoMovimiento, monto: schema.movimientos.monto })
+    .from(schema.movimientos).where(eq(schema.movimientos.anulado, false));
+  const saldoHoy = r2(movs.reduce((s, m) => s + (m.tipo === 'Ingreso' ? Number(m.monto) : -Number(m.monto)), 0));
+  const sum = (f: (d: (typeof docs)[number]) => boolean) => r2(docs.filter(f).reduce((s, d) => s + Number(d.saldo), 0));
+  const proyeccion = [0, 30, 60].map((d) => {
+    const cobros = d === 0 ? 0 : sum((x) => x.tipo === 'cxc' && enDias(x.fechaVenc, d));
+    const pagos = d === 0 ? 0 : sum((x) => x.tipo === 'cxp' && enDias(x.fechaVenc, d));
+    return { dias: d, cobros, pagos, saldo: r2(saldoHoy + cobros - pagos) };
+  });
+
+  // Conciliación del periodo, por cuenta bancaria
+  const lineas = await db.select({ cuentaId: schema.extractosBancarios.cuentaId, estado: schema.extractoLineas.estado })
+    .from(schema.extractoLineas)
+    .innerJoin(schema.extractosBancarios, eq(schema.extractoLineas.extractoId, schema.extractosBancarios.id))
+    .where(and(gte(schema.extractoLineas.fecha, desde), lte(schema.extractoLineas.fecha, hasta)));
+  const porCuenta = new Map<string, { conciliado: number; partidas: number; pendiente: number }>();
+  for (const l of lineas) {
+    if (!l.cuentaId || l.estado === 'duplicado' || l.estado === 'ignorado') continue;
+    const e = porCuenta.get(l.cuentaId) ?? { conciliado: 0, partidas: 0, pendiente: 0 };
+    if (l.estado === 'conciliado') e.conciliado++;
+    else if (l.estado === 'diferencia') e.partidas++;
+    else e.pendiente++;
+    porCuenta.set(l.cuentaId, e);
+  }
+  const conciliacion = [...porCuenta.entries()].map(([id, v]) => {
+    const c = cuentas.find((x) => x.id === id);
+    return { cuentaId: id, cuenta: c?.descripcion ?? c?.codigo ?? '—', ...v, total: v.conciliado + v.partidas + v.pendiente };
+  }).sort((a, b) => b.total - a.total);
+
+  // Gasto por cuenta contable · periodo vs anterior (base sin IGV, que es el costo)
+  const gastoMes = async (p: string) => {
+    const [y, m] = p.split('-').map(Number) as [number, number];
+    const d1 = `${p}-01`, d2 = `${p}-${String(fin(y, m)).padStart(2, '0')}`;
+    const rows = await db.select({ cuenta: schema.gastos.cuentaContable, v: sql<number>`coalesce(sum(${schema.gastos.subtotal}),0)::float8` })
+      .from(schema.gastos)
+      .where(and(gte(schema.gastos.fecha, d1), lte(schema.gastos.fecha, d2)))
+      .groupBy(schema.gastos.cuentaContable);
+    return new Map(rows.map((x) => [x.cuenta ?? '(sin cuenta)', r2(Number(x.v))]));
+  };
+  const [gAct, gPrev] = await Promise.all([gastoMes(periodo), gastoMes(periodoPrev)]);
+  const cuentasGasto = [...new Set([...gAct.keys(), ...gPrev.keys()])]
+    .map((c) => ({ cuenta: c, actual: gAct.get(c) ?? 0, anterior: gPrev.get(c) ?? 0 }))
+    .sort((a, b) => b.actual - a.actual)
+    .slice(0, 10);
+
+  res.json({
+    periodo, periodoAnterior: periodoPrev, corte: hasta,
+    aging: { cxc: ladoAging('cxc'), cxp: ladoAging('cxp') },
+    proyeccion: { saldoHoy, puntos: proyeccion },
+    conciliacion,
+    gastoPorCuenta: cuentasGasto,
+  });
 });
 
 // ─── Gastos (Fact de Compras) ────────────────────────────────
@@ -387,8 +533,10 @@ router.post('/proyectos/:id/movimientos', async (req, res) => {
   if (!parse.success) return res.status(400).json({ error: parse.error.flatten() });
   { const mErr = validarMonedaTC(parse.data.moneda, parse.data.tipoCambio); if (mErr) return res.status(400).json({ error: mErr }); }
   { const cErr = await validarCuentaContable(parse.data.cuentaContable); if (cErr) return res.status(400).json({ error: cErr }); } // WS1
+  { const kErr = await errorCajaEnRojo(parse.data.cuentaId, parse.data.tipoMovimiento, parse.data.monto); if (kErr) return res.status(400).json({ error: kErr }); }
   if (await bloqueoPeriodo(parse.data.fecha, res)) return;
   const [mov] = await db.insert(schema.movimientos).values({ proyectoId: req.params.id!, ...movValues(parse.data), userId: req.user!.id }).returning();
+  if (parse.data.ordenCompraId) await sincronizarPagoOc(db, parse.data.ordenCompraId, { email: req.user!.email });
   await audit(req, { action: 'create', entityType: 'movimiento', entityId: mov!.id, after: { monto: mov!.monto, tipo: mov!.tipoMovimiento, naturaleza: mov!.naturalezaContable, cuentaId: mov!.cuentaId } });
   res.json({ movimiento: mov });
 });
@@ -399,6 +547,7 @@ router.delete('/movimientos/:id', async (req, res) => {
   const [prev] = await db.select().from(schema.movimientos).where(eq(schema.movimientos.id, req.params.id!));
   if (prev?.lockedAt) return res.status(423).json({ error: 'Movimiento congelado por cierre · reabrir el periodo primero (ni admin borra historia cerrada)' }); // H2.1
   await db.delete(schema.movimientos).where(eq(schema.movimientos.id, req.params.id!));
+  if (prev?.ordenCompraId) await sincronizarPagoOc(db, prev.ordenCompraId);
   await audit(req, { action: 'hard_delete', entityType: 'movimiento', entityId: req.params.id!, before: prev ?? null, motivo: 'admin hard-delete' });
   res.json({ ok: true });
 });
@@ -448,8 +597,10 @@ router.post('/movimientos/:id/anular', async (req, res) => {
       sql`${schema.asientos.cerradoMes} is null`,
     ))
     .returning({ id: schema.asientos.id });
-  await audit(req, { action: 'anular', entityType: 'movimiento', entityId: mov!.id, before: { anulado: false, monto: prev.monto }, after: { anulado: true, aplicacionesAnuladas: devueltas, conciliacionesRevertidas: lineasRevertidas.length, asientosAnulados: asientosAnulados.length }, motivo });
-  res.json({ movimiento: mov, asientosAnulados: asientosAnulados.length });
+  // el pago anulado devuelve la OC a pendiente (antes quedaba 'pagada' sin movimiento vivo)
+  const pagoOc = prev.ordenCompraId ? await sincronizarPagoOc(db, prev.ordenCompraId) : null;
+  await audit(req, { action: 'anular', entityType: 'movimiento', entityId: mov!.id, before: { anulado: false, monto: prev.monto }, after: { anulado: true, aplicacionesAnuladas: devueltas, conciliacionesRevertidas: lineasRevertidas.length, asientosAnulados: asientosAnulados.length, ocEstadoPago: pagoOc?.estadoPago ?? null }, motivo });
+  res.json({ movimiento: mov, asientosAnulados: asientosAnulados.length, ...(pagoOc ? { ordenCompra: pagoOc } : {}) });
 });
 
 // ─── Inventario (Fact de Inventario) · FIN-3 ─────────────────
@@ -582,11 +733,12 @@ router.get('/movimientos', async (req, res) => {
   const { proyectoId } = req.query as { proyectoId?: string };
   const list = await db.select().from(schema.movimientos).where(proyectoId ? eq(schema.movimientos.proyectoId, proyectoId) : undefined).orderBy(desc(schema.movimientos.fecha));
   const pm = await proyectoMap();
+  const adj = await adjuntosPorMovimiento();
   // los anulados se listan (historial) pero NO cuentan en los totales
   const vivos = list.filter((m) => !m.anulado);
   const ingresos = vivos.filter((m) => m.tipoMovimiento === 'Ingreso').reduce((s, m) => s + Number(m.monto), 0);
   const egresos = vivos.filter((m) => m.tipoMovimiento === 'Egreso').reduce((s, m) => s + Number(m.monto), 0);
-  res.json({ movimientos: list.map((m) => ({ ...m, proyectoCodigo: m.proyectoId ? pm.get(m.proyectoId)?.codigo ?? null : null })), stats: { count: list.length, ingresos, egresos, neto: ingresos - egresos } });
+  res.json({ movimientos: list.map((m) => ({ ...m, proyectoCodigo: m.proyectoId ? pm.get(m.proyectoId)?.codigo ?? null : null, adjuntos: adj.get(m.id) ?? 0 })), stats: { count: list.length, ingresos, egresos, neto: ingresos - egresos } });
 });
 router.post('/movimientos', async (req, res) => {
   const parse = movSchemaG.safeParse(req.body);
@@ -601,6 +753,7 @@ router.post('/movimientos', async (req, res) => {
   }
   { const mErr = validarMonedaTC(rest.moneda, rest.tipoCambio); if (mErr) return res.status(400).json({ error: mErr }); }
   { const cErr = await validarCuentaContable(rest.cuentaContable); if (cErr) return res.status(400).json({ error: cErr }); } // WS1
+  { const kErr = await errorCajaEnRojo(rest.cuentaId, rest.tipoMovimiento, rest.monto); if (kErr) return res.status(400).json({ error: kErr }); }
   if (await bloqueoPeriodo(rest.fecha, res)) return;
   const base = movValues(rest);
   const uid = req.user!.id;
@@ -633,7 +786,13 @@ router.post('/movimientos', async (req, res) => {
         if (await aplicarPagoAOrigen(tx, { docOrigenTipo: 'gasto', docOrigenId: rest.gastoId, movimientoId: m!.id, monto: rest.monto, fecha: rest.fecha, userId: uid })) n = 1;
       } else if (rest.valorizacionId) {
         if (await aplicarPagoAOrigen(tx, { docOrigenTipo: 'valorizacion', docOrigenId: rest.valorizacionId, movimientoId: m!.id, monto: rest.monto, fecha: rest.fecha, userId: uid })) n = 1;
+      } else if (rest.ordenCompraId && rest.tipoMovimiento === 'Egreso') {
+        // Pagar una OC baja la CxP de su comprobante (la deuda vive en la factura, no en la OC).
+        // Sin comprobante todavía no hay nada que aplicar: el pago queda como adelanto.
+        n = (await aplicarPagoOcACxP(tx, { ordenCompraId: rest.ordenCompraId, movimientoId: m!.id, monto: rest.monto, fecha: rest.fecha, userId: uid })).length;
       }
+      // El movimiento es la verdad del pago de la OC: su estado se deriva aquí mismo.
+      if (rest.ordenCompraId) await sincronizarPagoOc(tx, rest.ordenCompraId, { email: req.user!.email });
       return { mov: m!, aplicadas: n };
     });
     await audit(req, { action: 'create', entityType: 'movimiento', entityId: mov.id, after: { monto: mov.monto, tipo: mov.tipoMovimiento, naturaleza: mov.naturalezaContable, cuentaId: mov.cuentaId, aplicadas } });
@@ -642,6 +801,80 @@ router.post('/movimientos', async (req, res) => {
     if (e instanceof DocumentoError) return res.status(e.status).json({ error: e.message });
     throw e;
   }
+});
+
+// ─── Sustento documental del movimiento (voucher · boleta · constancia) ──────
+// Reusa documento_adjunto (entidadTipo='movimiento') · N adjuntos por movimiento.
+// Archivo al NAS en NAS_ROOT_ADMIN/Tesoreria/<YYYY-MM>/<movId>/.
+const movUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
+// Deben estar en el CHECK docadj_tipo_chk (ver packages/db/src/alter-adjunto-movimiento.ts)
+const DOC_TIPOS_MOV = ['voucher', 'comprobante_pago', 'factura', 'boleta', 'constancia', 'otro'] as const;
+
+/** Map movimientoId → nº de adjuntos. Una sola lectura (sin IN gigante con miles de movimientos). */
+async function adjuntosPorMovimiento(): Promise<Map<string, number>> {
+  const rows = await db.select({ entidadId: schema.documentoAdjunto.entidadId })
+    .from(schema.documentoAdjunto)
+    .where(eq(schema.documentoAdjunto.entidadTipo, 'movimiento'));
+  const m = new Map<string, number>();
+  for (const r of rows) m.set(r.entidadId, (m.get(r.entidadId) ?? 0) + 1);
+  return m;
+}
+
+router.get('/movimientos/:id/adjuntos', async (req, res) => {
+  res.json({ adjuntos: await listarDocumentos('movimiento', req.params.id!) });
+});
+
+// multer + @types/express 4 no cuadran en el overload del handler (misma deuda que cpe.ts) → cast
+// biome-ignore lint/suspicious/noExplicitAny: multer + @types/express 4
+router.post('/movimientos/:id/adjuntos', movUpload.single('file') as any, async (req, res) => {
+  const id = req.params.id!;
+  if (!req.file) return res.status(400).json({ error: 'Archivo requerido' });
+  const docTipo = String((req.body as Record<string, string>).docTipo ?? 'voucher');
+  if (!DOC_TIPOS_MOV.includes(docTipo as (typeof DOC_TIPOS_MOV)[number])) {
+    return res.status(400).json({ error: `docTipo inválido · usa: ${DOC_TIPOS_MOV.join(' | ')}` });
+  }
+  const [mov] = await db.select().from(schema.movimientos).where(eq(schema.movimientos.id, id)).limit(1);
+  if (!mov) return res.status(404).json({ error: 'Movimiento no encontrado' });
+  if (mov.lockedAt) return res.status(423).json({ error: 'Movimiento congelado por cierre de periodo' });
+  try {
+    const safe = (req.file.originalname || 'archivo').replace(/[^\w.\-]/g, '_').slice(-80);
+    const { nasPath, id: adjId } = await registrarDocumento({
+      modulo: 'Tesoreria', entidadTipo: 'movimiento', entidadId: id, docTipo,
+      fileBuffer: req.file.buffer, nombreArchivo: `${Date.now()}_${safe}`,
+      subidoPor: req.user!.id, subPath: `${String(mov.fecha).slice(0, 7)}/${id}`,
+    });
+    await audit(req, { action: 'adjunto_add', entityType: 'movimiento', entityId: id, after: { docTipo, nasPath } });
+    res.json({ ok: true, id: adjId, nasPath });
+  } catch (e) {
+    res.status(502).json({ error: (e as Error).message });
+  }
+});
+
+router.get('/movimientos/:id/adjuntos/:adjId', async (req, res) => {
+  const [row] = await db.select().from(schema.documentoAdjunto)
+    .where(and(eq(schema.documentoAdjunto.id, req.params.adjId!), eq(schema.documentoAdjunto.entidadId, req.params.id!)))
+    .limit(1);
+  if (!row) return res.status(404).json({ error: 'Adjunto no encontrado' });
+  try {
+    const { stream, filename } = await nasDownload(row.nasPath);
+    if (!stream) return res.status(502).json({ error: 'NAS sin stream' });
+    res.setHeader('Content-Disposition', `inline; filename="${row.nombreArchivo ?? filename}"`);
+    stream.on('error', () => { if (!res.headersSent) res.status(502).json({ error: 'NAS download error' }); });
+    stream.pipe(res);
+  } catch (e) {
+    res.status(502).json({ error: (e as Error).message });
+  }
+});
+
+// Desliga el adjunto del movimiento (el archivo queda en el NAS como evidencia · no se borra).
+// ponytail: sin borrado físico; si hace falta purgar el NAS, se hace desde el explorador de documentos.
+router.delete('/movimientos/:id/adjuntos/:adjId', async (req, res) => {
+  const rows = await db.delete(schema.documentoAdjunto)
+    .where(and(eq(schema.documentoAdjunto.id, req.params.adjId!), eq(schema.documentoAdjunto.entidadId, req.params.id!)))
+    .returning({ nasPath: schema.documentoAdjunto.nasPath });
+  if (!rows.length) return res.status(404).json({ error: 'Adjunto no encontrado' });
+  await audit(req, { action: 'adjunto_del', entityType: 'movimiento', entityId: req.params.id!, before: { nasPath: rows[0]!.nasPath } });
+  res.json({ ok: true });
 });
 
 // ─── F3.2 · Cajas y rendiciones por proyecto ─────────────────────
@@ -665,13 +898,34 @@ async function saldosDeCajas(cuentaIds: string[]) {
 
 router.get('/cajas', async (_req, res) => {
   const list = await db.select().from(schema.cajas).orderBy(desc(schema.cajas.createdAt));
-  const saldos = await saldosDeCajas(list.map((c) => c.cuentaId));
+  // Hay DOS cosas que se llaman caja: la cuenta de tipo caja (plata) y la caja con encargado y
+  // rendición (control). Una cuenta de caja sin su caja no la vigila nadie — así llegó la Caja
+  // Chica Oficina a −S/ 800. Se listan aparte para que dejen de ser invisibles.
+  const cuentasCaja = await db.select().from(schema.cuentasBancarias)
+    .where(and(eq(schema.cuentasBancarias.tipo, 'caja'), eq(schema.cuentasBancarias.activo, true)));
+  const conCaja = new Set(list.map((c) => c.cuentaId));
+  const saldosTodas = await saldosDeCajas([...new Set([...list.map((c) => c.cuentaId), ...cuentasCaja.map((c) => c.id)])]);
   const pm = await proyectoMap();
+  const r2n = (n: number) => Math.round(n * 100) / 100;
+  const sinControl = cuentasCaja
+    .filter((c) => !conCaja.has(c.id))
+    .map((c) => {
+      const s = saldosTodas.get(c.id) ?? { entregado: 0, rendido: 0, docs: 0 };
+      const saldo = r2n(s.entregado - s.rendido);
+      return {
+        cuentaId: c.id, codigo: c.codigo, descripcion: c.descripcion, cuentaContable: c.cuentaContable,
+        entregado: r2n(s.entregado), rendido: r2n(s.rendido), docs: s.docs, saldo,
+        // dos avisos distintos: plata en rojo (error de registro) y mapeo contable inválido
+        enRojo: saldo < -0.005,
+        mapeoInvalido: !!c.cuentaContable && c.cuentaContable.startsWith('104'),
+      };
+    });
   res.json({
     cajas: list.map((c) => {
-      const s = saldos.get(c.cuentaId) ?? { entregado: 0, rendido: 0, docs: 0 };
-      return { ...c, proyectoCodigo: pm.get(c.proyectoId)?.codigo ?? null, ...s, saldo: Math.round((s.entregado - s.rendido) * 100) / 100 };
+      const s = saldosTodas.get(c.cuentaId) ?? { entregado: 0, rendido: 0, docs: 0 };
+      return { ...c, proyectoCodigo: pm.get(c.proyectoId)?.codigo ?? null, ...s, saldo: r2n(s.entregado - s.rendido) };
     }),
+    sinControl,
   });
 });
 
@@ -797,6 +1051,54 @@ router.post('/ventas', async (req, res, next) => {
 });
 
 // F2.1 · GET /ventas?proyectoId= · registro de ventas (valorizaciones con comprobante + standalone F3.1)
+// Detalle de una venta (valorización facturada o venta suelta): su cuenta por cobrar, los
+// cobros aplicados y la detracción. Espejo de /gastos/:id/detalle — el cobro se registra desde aquí.
+router.get('/ventas/:id/detalle', async (req, res) => {
+  const id = req.params.id!;
+  const d = schema.documentoPendiente;
+  const [valo] = await db.select().from(schema.valorizaciones).where(eq(schema.valorizaciones.id, id)).limit(1);
+  const [venta] = valo ? [null] : await db.select().from(schema.ventas).where(eq(schema.ventas.id, id)).limit(1);
+  if (!valo && !venta) return res.status(404).json({ error: 'Venta no encontrada' });
+  const origenTipo = valo ? 'valorizacion' : 'venta';
+
+  const [documento] = await db.select().from(d).where(and(eq(d.docOrigenTipo, origenTipo), eq(d.docOrigenId, id)));
+  const aplicaciones = documento
+    ? await db.select().from(schema.aplicacionDocumento).where(eq(schema.aplicacionDocumento.documentoPendienteId, documento.id)).orderBy(asc(schema.aplicacionDocumento.createdAt))
+    : [];
+  const [detraccion] = await db.select().from(schema.detraccionDocumento)
+    .where(and(eq(schema.detraccionDocumento.docOrigenTipo, origenTipo), eq(schema.detraccionDocumento.docOrigenId, id)));
+
+  const [cliente] = valo?.proyectoId
+    ? await db.select({ razon: schema.clientes.razonSocial, ruc: schema.clientes.ruc })
+        .from(schema.proyectos).leftJoin(schema.clientes, eq(schema.clientes.id, schema.proyectos.clienteId))
+        .where(eq(schema.proyectos.id, valo.proyectoId)).limit(1)
+    : [null];
+
+  const cabecera = valo
+    ? {
+        id: valo.id, tipo: 'valorizacion' as const,
+        etiqueta: `VAL-${String(valo.numero).padStart(2, '0')}`,
+        fecha: String(valo.fechaEmision ?? ''),
+        comprobante: [valo.comprobanteSerie, valo.comprobanteNumero].filter(Boolean).join('-') || null,
+        total: Number(valo.montoTotalConIgv ?? valo.montoTotal),
+        retencion: Number(valo.montoRetencion ?? 0),
+        amortizacion: Number(valo.montoAmortizaciones ?? 0),
+        status: valo.status,
+        terceroRazon: cliente?.razon ?? null, terceroRuc: cliente?.ruc ?? null,
+      }
+    : {
+        id: venta!.id, tipo: 'venta' as const,
+        etiqueta: [venta!.serie, venta!.numero].filter(Boolean).join('-') || 's/n',
+        fecha: String(venta!.fechaEmision ?? ''),
+        comprobante: [venta!.serie, venta!.numero].filter(Boolean).join('-') || null,
+        total: Number(venta!.total), retencion: Number(venta!.retencionIgv ?? 0), amortizacion: 0,
+        status: documento ? documento.estado : null,
+        terceroRazon: venta!.clienteRazon ?? null, terceroRuc: venta!.clienteRuc ?? null,
+      };
+
+  res.json({ cabecera, documento: documento ?? null, aplicaciones, detraccion: detraccion ?? null });
+});
+
 router.get('/ventas', async (req, res) => {
   const { proyectoId } = req.query as { proyectoId?: string };
   const rows = await db
@@ -897,10 +1199,14 @@ router.get('/ventas', async (req, res) => {
   });
 
   const ventas = [...deValos, ...deStandalone].sort((a, b) => String(b.fechaEmision).localeCompare(String(a.fechaEmision)));
+  // El saldo por cobrar es el del SUB-MAYOR (misma fuente que el resumen y el reporte), no la
+  // bandera 'cobrada': una venta cobrada a medias tiene saldo y la bandera no lo sabe.
+  const saldoDoc = saldoPorOrigen(await documentosAbiertos(db));
+  const saldoDe = (v: { id: string; valorizacionId?: string | null }) => saldoDoc.get(v.id) ?? (v.valorizacionId ? saldoDoc.get(v.valorizacionId) ?? 0 : 0);
   const stats = {
     count: ventas.length,
     total: ventas.reduce((s, v) => s + v.total, 0),
-    porCobrar: ventas.filter((v) => !v.cobrada && v.total > 0).reduce((s, v) => s + v.total - Number(v.retencion ?? 0), 0),
+    porCobrar: Math.round(ventas.reduce((s, v) => s + saldoDe(v as { id: string }), 0) * 100) / 100,
     retencion: ventas.reduce((s, v) => s + Number(v.retencion ?? 0), 0),
     detraccion: ventas.reduce((s, v) => s + Number(v.detraccion ?? 0), 0),
   };
@@ -991,7 +1297,7 @@ router.get('/finanzas/resumen', async (req, res) => {
       status: v.status,
       monto: Number(v.montoTotalConIgv ?? v.montoTotal),
     }));
-  const totalPorCobrar = porCobrarList.reduce((s, v) => s + v.monto, 0);
+  const totalValosPorFacturar = porCobrarList.reduce((s, v) => s + v.monto, 0);
 
   // 4· Por pagar (OC comprometidas no cerradas)
   const porPagarList = ocs
@@ -1003,7 +1309,7 @@ router.get('/finanzas/resumen', async (req, res) => {
       estado: o.estado,
       monto: Number(o.montoNetoPagar ?? o.total),
     }));
-  const totalPorPagar = porPagarList.reduce((s, o) => s + o.monto, 0);
+  const totalComprometidoOc = porPagarList.reduce((s, o) => s + o.monto, 0);
 
   // 5· Garantías vigentes
   const garantias = gars
@@ -1048,8 +1354,7 @@ router.get('/finanzas/resumen', async (req, res) => {
   const dp = schema.documentoPendiente;
   const VALO_DEV = ['aprobada', 'conformidad_supervision', 'facturada', 'cobrada'];
   const [docsAbiertos, detrPend, valosSinCpe, bandejaN, concilN, gastadoPorObra] = await Promise.all([
-    db.select({ tipo: dp.tipo, saldo: dp.saldoPendiente, fechaVenc: dp.fechaVenc, terceroRazon: dp.terceroRazon, docSerie: dp.docSerie, docNumero: dp.docNumero })
-      .from(dp).where(inArray(dp.estado, ['abierto', 'parcial'])),
+    documentosAbiertos(db),
     db.select({ monto: schema.detraccionDocumento.monto, docOrigenId: schema.detraccionDocumento.docOrigenId })
       .from(schema.detraccionDocumento).where(eq(schema.detraccionDocumento.estado, 'pendiente')),
     db.select({ id: schema.valorizaciones.id, numero: schema.valorizaciones.numero, proyectoId: schema.valorizaciones.proyectoId })
@@ -1070,13 +1375,8 @@ router.get('/finanzas/resumen', async (req, res) => {
     rows.filter(f).reduce((s, r) => s + Number(r.saldo), 0);
   const enDias = (venc: string | null, d: number) => venc != null && venc <= new Date(Date.now() + d * 86400000).toISOString().slice(0, 10);
   const vencida = (venc: string | null) => venc != null && venc < hoy;
-  const bucket = (tipo: 'cxp' | 'cxc') => {
-    const rows = docsAbiertos.filter((r) => r.tipo === tipo);
-    const corriente = sumBy(rows, (r) => !vencida(r.fechaVenc));
-    const v30 = sumBy(rows, (r) => vencida(r.fechaVenc) && enDias(r.fechaVenc, -0) && !((r.fechaVenc ?? '') < new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10)));
-    const mas30 = sumBy(rows, (r) => (r.fechaVenc ?? '') < new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10) && r.fechaVenc != null);
-    return { corriente, v30, mas30, total: corriente + v30 + mas30 };
-  };
+  const agingCxc = agingSubMayor(docsAbiertos, 'cxc');
+  const agingCxp = agingSubMayor(docsAbiertos, 'cxp');
   const cxpPorVencer7 = docsAbiertos.filter((r) => r.tipo === 'cxp' && !vencida(r.fechaVenc) && enDias(r.fechaVenc, 7));
   const resumenV2 = {
     accion: {
@@ -1096,7 +1396,7 @@ router.get('/finanzas/resumen', async (req, res) => {
       d30: { cobros: sumBy(docsAbiertos, (r) => r.tipo === 'cxc' && enDias(r.fechaVenc, 30)), pagos: sumBy(docsAbiertos, (r) => r.tipo === 'cxp' && enDias(r.fechaVenc, 30)) },
       d60: { cobros: sumBy(docsAbiertos, (r) => r.tipo === 'cxc' && enDias(r.fechaVenc, 60)), pagos: sumBy(docsAbiertos, (r) => r.tipo === 'cxp' && enDias(r.fechaVenc, 60)) },
     },
-    aging: { cxc: bucket('cxc'), cxp: bucket('cxp') },
+    aging: { cxc: agingCxc, cxp: agingCxp },
     utilidadPorProyecto: valos.length || gastadoPorObra.length
       ? [...new Set([...valos.map((v) => v.proyectoId), ...gastadoPorObra.map((g) => g.proyectoId!)])].map((pid) => {
           const valorizado = valos.filter((v) => v.proyectoId === pid && VALO_DEV.includes(v.status)).reduce((s, v) => s + Number(v.montoCd), 0);
@@ -1115,15 +1415,22 @@ router.get('/finanzas/resumen', async (req, res) => {
       egresosMes: mesData.egresos,
       saldoMes: mesData.ingresos - mesData.egresos,
       totalCaja,
-      porCobrar: totalPorCobrar,
-      porPagar: totalPorPagar,
+      // UNA sola definición (lib/saldosTerceros): la deuda viva del sub-mayor, no compromisos
+      porCobrar: agingCxc.total,
+      porPagar: agingCxp.total,
     },
     flujoMensual: flujo6,
     tesoreria: { cuentas: tesoreria, totalCaja },
-    porCobrar: porCobrarList.map((v) => ({ ...v, proyectoCodigo: codigoOf(v.proyectoId), proyectoNombre: nombreOf(v.proyectoId) })),
-    porPagar: porPagarList.map((o) => ({ ...o, proyectoCodigo: codigoOf(o.proyectoId), proyectoNombre: nombreOf(o.proyectoId) })),
+    // Nombres honestos: NO son cuentas por cobrar/pagar.
+    // valorizacionesPorFacturar = obra devengada que aún no tiene comprobante.
+    // comprometidoOc = órdenes abiertas; compromiso de caja futura, no deuda exigible.
+    valorizacionesPorFacturar: porCobrarList.map((v) => ({ ...v, proyectoCodigo: codigoOf(v.proyectoId), proyectoNombre: nombreOf(v.proyectoId) })),
+    comprometidoOc: porPagarList.map((o) => ({ ...o, proyectoCodigo: codigoOf(o.proyectoId), proyectoNombre: nombreOf(o.proyectoId) })),
     garantias: garantias.map((g) => ({ ...g, proyectoCodigo: codigoOf(g.proyectoId), proyectoNombre: nombreOf(g.proyectoId) })),
-    totals: { porCobrar: totalPorCobrar, porPagar: totalPorPagar, garantias: totalGarantias },
+    totals: {
+      porCobrar: agingCxc.total, porPagar: agingCxp.total, garantias: totalGarantias,
+      valorizacionesPorFacturar: totalValosPorFacturar, comprometidoOc: totalComprometidoOc,
+    },
   });
 });
 

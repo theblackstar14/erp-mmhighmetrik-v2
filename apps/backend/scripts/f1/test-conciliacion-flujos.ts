@@ -3,7 +3,8 @@
  *   node apps/backend/node_modules/tsx/dist/cli.mjs apps/backend/scripts/f1/test-conciliacion-flujos.ts
  * A import CSV + clasificación de casos (itf/cargo_banco/abono/cargo) · B lote cargos del banco →
  * movimientos 6412/679 conciliados de frente · C registrar-desde-extracto: movimiento nuevo +
- * conciliar liga la línea · D re-import del mes: líneas con misma fecha+monto+N°op entran 'ignorado'.
+ * conciliar liga la línea · D re-import del mes: las repetidas entran 'duplicado' (ya no 'ignorado':
+ * el sistema marca repeticiones, una persona nunca "ignora" plata del banco).
  * Limpia lo que crea. DATABASE_URL=erp_mmh_test. Exit 0 = verde.
  */
 import assert from 'node:assert/strict';
@@ -102,7 +103,7 @@ const movIds: string[] = [];
     extractoIds.push(D.body.extracto.id);
     assert.equal(D.body.duplicadasOtroExtracto, 2, 'D: 2 duplicadas detectadas');
     const L3 = await call('GET', `/conciliacion/${D.body.extracto.id}/lineas`);
-    assert.equal(L3.body.lineas.filter((l: any) => l.estado === 'ignorado').length, 2, 'D: repetidas → ignorado');
+    assert.equal(L3.body.lineas.filter((l: any) => l.estado === 'duplicado').length, 2, 'D: repetidas → duplicado');
     assert.equal(L3.body.lineas.filter((l: any) => l.estado === 'pendiente').length, 1, 'D: la nueva queda pendiente');
     console.log('  ✓ D re-import: 2 repetidas ignoradas · 1 nueva pendiente');
 

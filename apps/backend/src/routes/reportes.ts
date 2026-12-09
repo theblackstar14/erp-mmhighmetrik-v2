@@ -5,6 +5,7 @@
  * (A1 estado de obra y C1 export plantilla van aparte.)
  */
 import { db, schema } from '@erp/db';
+import { diasVencido, documentosAbiertos } from '../lib/saldosTerceros.js';
 import { inArray } from 'drizzle-orm';
 import { Router } from 'express';
 import * as XLSX from 'xlsx';
@@ -32,23 +33,32 @@ async function proyMap() {
 
 // A2 · Cuentas por cobrar (valos facturadas/emitidas sin cobrar · antigüedad)
 async function repCuentasCobrar(): Promise<Reporte> {
+  // Misma fuente que el resumen y que Ventas: el sub-mayor (lib/saldosTerceros). Antes este
+  // reporte listaba valorizaciones no cobradas y salía vacío mientras el resumen mostraba saldo.
   const pm = await proyMap();
-  const vals = await db.select().from(schema.valorizaciones);
-  const rows = vals
-    .filter((v) => !['cobrada', 'borrador', 'rechazada'].includes(v.status))
-    .map((v) => {
-      const p = pm.get(v.proyectoId);
-      const dias = diasDesde(String(v.fechaEmision));
-      return { proy: p ? `${p.codigo} · ${p.nombre}` : '—', num: `V${String(v.numero).padStart(2, '0')}`, per: v.mesPeriodo ?? '', fe: String(v.fechaEmision).slice(0, 10), dias, bk: bucket(dias), monto: r2(Number(v.montoTotal)) };
+  const docs = (await documentosAbiertos(db)).filter((d) => d.tipo === 'cxc');
+  const rows = docs
+    .map((d) => {
+      const p = d.obraId ? pm.get(d.obraId) : null;
+      const dias = diasVencido(d.fechaVenc);
+      return {
+        proy: p ? `${p.codigo} · ${p.nombre}` : 'Oficina',
+        tercero: d.terceroRazon ?? d.terceroRuc ?? '—',
+        doc: [d.docSerie, d.docNumero].filter(Boolean).join('-') || 's/n',
+        fe: d.fechaEmision ? String(d.fechaEmision).slice(0, 10) : '',
+        venc: d.fechaVenc ? String(d.fechaVenc).slice(0, 10) : '',
+        dias, bk: dias > 0 ? bucket(dias) : 'Corriente',
+        monto: r2(Number(d.saldo)),
+      };
     })
-    .sort((a, b) => b.dias - a.dias);
+    .sort((a, b) => b.dias - a.dias || b.monto - a.monto);
   const total = r2(rows.reduce((s, x) => s + x.monto, 0));
   return {
     titulo: 'Cuentas por cobrar',
-    headers: ['Proyecto', 'Valorización', 'Periodo', 'Fecha emisión', 'Días', 'Antigüedad', 'Monto S/'],
-    data: rows.map((x) => [x.proy, x.num, x.per, x.fe, x.dias, x.bk, x.monto]),
-    footer: ['TOTAL', '', '', '', '', '', total],
-    nota: 'Valorizaciones emitidas/facturadas aún no cobradas.',
+    headers: ['Proyecto', 'Cliente', 'Documento', 'Emisión', 'Vencimiento', 'Días vencido', 'Antigüedad', 'Saldo S/'],
+    data: rows.map((x) => [x.proy, x.tercero, x.doc, x.fe, x.venc, String(x.dias), x.bk, x.monto]),
+    footer: ['TOTAL', '', '', '', '', '', '', total],
+    nota: 'Saldo vivo del sub-mayor de cuentas por cobrar (factura emitida menos cobros aplicados). Misma cifra que el resumen.',
   };
 }
 

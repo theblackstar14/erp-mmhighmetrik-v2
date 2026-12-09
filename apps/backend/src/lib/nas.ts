@@ -57,8 +57,16 @@ export async function nasCreateFolder(parentPath: string, name: string): Promise
 }
 
 export async function nasUpload(destFolder: string, filename: string, buffer: Buffer): Promise<void> {
+  const folder = destFolder.replace(/\/$/, '');
+  // WebDAV responde 409 Conflict a un PUT cuya carpeta padre no existe (no la crea solo).
+  // Crear el árbol antes vale un MKCOL y le sirve a todos los que suben archivos.
   try {
-    await nas().putFileContents(`${destFolder.replace(/\/$/, '')}/${filename}`, buffer, { overwrite: true });
+    await nas().createDirectory(folder, { recursive: true });
+  } catch (e) {
+    if (!/405|409|exist/i.test((e as Error)?.message ?? '')) throw wrapErr(e);
+  }
+  try {
+    await nas().putFileContents(`${folder}/${filename}`, buffer, { overwrite: true });
   } catch (e) {
     throw wrapErr(e);
   }

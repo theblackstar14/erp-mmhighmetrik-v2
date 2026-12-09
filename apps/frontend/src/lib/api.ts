@@ -266,7 +266,7 @@ export const api = {
       return req<{ movimientos: Movimiento[]; stats: { count: number; ingresos: number; egresos: number; neto: number } }>(`/api/movimientos${qs.toString() ? `?${qs}` : ''}`);
     },
     // F3.2 · cajas y rendiciones por proyecto (entrega = transferencia banco→caja · 1413)
-    listCajas: () => req<{ cajas: CajaRow[] }>('/api/cajas'),
+    listCajas: () => req<{ cajas: CajaRow[]; sinControl: CuentaCajaSinControl[] }>('/api/cajas'),
     createCaja: (data: { proyectoId: string; encargado: string; monto: number; cuentaOrigenId: string; numOperacion: string; fecha: string; notas?: string | null }) =>
       req<{ caja: CajaRow; cuenta: CuentaBancaria }>('/api/cajas', { method: 'POST', body: JSON.stringify(data) }),
     cerrarCaja: (id: string, data: { fecha: string; devolucion?: { cuentaDestinoId: string; numOperacion: string } | null }) =>
@@ -289,6 +289,19 @@ export const api = {
       req<{ gasto: Gasto }>('/api/gastos', { method: 'POST', body: JSON.stringify(data) }),
     createMovimientoGlobal: (data: MovimientoInput & { proyectoId?: string | null }) =>
       req<{ movimiento: Movimiento }>('/api/movimientos', { method: 'POST', body: JSON.stringify(data) }),
+    // Sustento documental del movimiento (documento_adjunto · entidadTipo='movimiento')
+    listAdjuntosMov: (movId: string) => req<{ adjuntos: AdjuntoMov[] }>(`/api/movimientos/${movId}/adjuntos`),
+    uploadAdjuntoMov: async (movId: string, file: File, docTipo = 'voucher'): Promise<{ id: string; nasPath: string }> => {
+      const fd = new FormData();
+      fd.append('file', file);
+      fd.append('docTipo', docTipo);
+      const res = await fetch(`${API_BASE}/api/movimientos/${movId}/adjuntos`, { method: 'POST', credentials: 'include', body: fd });
+      if (!res.ok) { const b = await res.json().catch(() => ({})); throw new ApiError(res.status, b.error ?? res.statusText, b); }
+      return res.json();
+    },
+    deleteAdjuntoMov: (movId: string, adjId: string) =>
+      req<{ ok: boolean }>(`/api/movimientos/${movId}/adjuntos/${adjId}`, { method: 'DELETE' }),
+    adjuntoMovUrl: (movId: string, adjId: string) => `${API_BASE}/api/movimientos/${movId}/adjuntos/${adjId}`,
     getResumen: (proyectoId?: string) => {
       const qs = proyectoId && proyectoId !== 'todos' ? `?proyectoId=${proyectoId}` : '';
       return req<FinanzasResumen>(`/api/finanzas/resumen${qs}`);
@@ -314,6 +327,30 @@ export const api = {
     // FX-4 · factura↔ítems
     inventarioDetalle: (id: string) =>
       req<{ item: InventarioItem; gasto: Gasto | null; itemsFactura: InventarioItem[]; valuacion: Valuacion | null; historial: InventarioItem[] }>(`/api/inventario/${id}/detalle`),
+    // Detalle real de una compra: líneas, cuenta por pagar, pagos aplicados y detracción.
+    // El endpoint existía desde Fase 1 y la pantalla solo mostraba inventario.
+    // Tablero de la contadora · los 4 cortes que deciden trabajo, en una lectura
+    getTablero: (periodo: string) => req<TableroContable>(`/api/tablero?periodo=${periodo}`),
+    // Espejo del detalle de compra, del lado de las ventas
+    getVentaDetalle: (id: string) =>
+      req<{
+        cabecera: {
+          id: string; tipo: 'valorizacion' | 'venta'; etiqueta: string; fecha: string;
+          comprobante: string | null; total: number; retencion: number; amortizacion: number;
+          status: string | null; terceroRazon: string | null; terceroRuc: string | null;
+        };
+        documento: DocumentoPendiente | null;
+        aplicaciones: AplicacionUI[];
+        detraccion: DetraccionUI | null;
+      }>(`/api/ventas/${id}/detalle`),
+    getGastoDetalle: (id: string) =>
+      req<{
+        gasto: Gasto;
+        lineas: GastoLineaUI[];
+        documento: DocumentoPendiente | null;
+        aplicaciones: AplicacionUI[];
+        detraccion: DetraccionUI | null;
+      }>(`/api/gastos/${id}/detalle`),
     gastoItems: (id: string) =>
       req<{ gasto: Gasto; items: InventarioItem[]; valuacion: Valuacion }>(`/api/gastos/${id}/items`),
   },
@@ -599,6 +636,7 @@ export const api = {
       return req<{
         ordenes: Array<
           OrdenCompra & {
+            pago: PagoOc | null;
             itemPrincipal: string | null;
             proveedor: { id: string; razonSocial: string; ruc: string | null } | null;
             proyecto: { id: string; codigo: string; nombre: string } | null;
@@ -623,6 +661,7 @@ export const api = {
         proveedor: Proveedor | null;
         proyecto: Proyecto | null;
         partida: { id: string; codigo: string; nombre: string } | null;
+        pago: PagoOc;
       }>(`/api/logistica/ordenes-compra/${id}`),
     setOcPartida: (id: string, partidaId: string | null) =>
       req<{ ok: boolean }>(`/api/logistica/ordenes-compra/${id}/partida`, {
@@ -693,12 +732,13 @@ export const api = {
     },
     enviarAprobacion: (id: string) =>
       req<{ oc: OrdenCompra }>(`/api/logistica/ordenes-compra/${id}/enviar-aprobacion`, { method: 'POST' }),
-    pagarOc: async (id: string, file: File, data?: { pagadoPorEmail?: string; fechaPago?: string; cuentaId?: string }): Promise<{ oc: OrdenCompra; gastoId: string | null }> => {
+    pagarOc: async (id: string, file: File, data?: { pagadoPorEmail?: string; fechaPago?: string; cuentaId?: string; monto?: number }): Promise<{ oc: OrdenCompra; gastoId: string | null; pago: PagoOc | null }> => {
       const fd = new FormData();
       fd.append('file', file);
       if (data?.pagadoPorEmail) fd.append('pagadoPorEmail', data.pagadoPorEmail);
       if (data?.fechaPago) fd.append('fechaPago', data.fechaPago);
       if (data?.cuentaId) fd.append('cuentaId', data.cuentaId);
+      if (data?.monto != null) fd.append('monto', String(data.monto));
       const res = await fetch(`${API_BASE}/api/logistica/ordenes-compra/${id}/pagar`, { method: 'POST', credentials: 'include', body: fd });
       if (!res.ok) { const b = await res.json().catch(() => ({})); throw new ApiError(res.status, b.error ?? res.statusText, b); }
       return res.json();
@@ -902,8 +942,15 @@ export const api = {
     },
     listExtractos: () => req<{ extractos: (ExtractoBancario & { conteos: Record<string, number> })[] }>('/api/conciliacion'),
     getLineas: (extractoId: string) => req<{ lineas: ExtractoLineaUI[] }>(`/api/conciliacion/${extractoId}/lineas`),
+    // Carga diaria: la bandeja se pide por cuenta + rango, no por archivo
+    getLineasCuenta: (cuenta: string, desde: string, hasta: string) =>
+      req<{ lineas: (ExtractoLineaUI & { archivo: string | null })[] }>(`/api/conciliacion/lineas?cuenta=${cuenta}&desde=${desde}&hasta=${hasta}`),
+    confirmarSugeridasRango: (cuenta: string, desde: string, hasta: string) =>
+      req<{ conciliadas: number; saltadas: number; bajaExcluidas: number }>('/api/conciliacion/confirmar-sugeridas', { method: 'POST', body: JSON.stringify({ cuenta, desde, hasta }) }),
     conciliar: (lineaId: string, movimientoId: string) => req<{ linea: ExtractoLineaUI }>(`/api/conciliacion/lineas/${lineaId}/conciliar`, { method: 'POST', body: JSON.stringify({ movimientoId }) }),
-    setEstado: (lineaId: string, estado: string, motivo?: string) => req<{ linea: ExtractoLineaUI }>(`/api/conciliacion/lineas/${lineaId}/estado`, { method: 'POST', body: JSON.stringify({ estado, motivo }) }),
+    // 'diferencia' = tipificar como partida conciliatoria (exige tipo + motivo) · 'pendiente' = deshacer
+    setEstado: (lineaId: string, estado: 'pendiente' | 'diferencia', opts?: { motivo?: string; partidaTipo?: PartidaTipo }) =>
+      req<{ linea: ExtractoLineaUI }>(`/api/conciliacion/lineas/${lineaId}/estado`, { method: 'POST', body: JSON.stringify({ estado, ...opts }) }),
     // F6 · confirma en lote las sugerencias del matcher (confianza baja queda fuera por defecto)
     confirmarSugeridas: (extractoId: string) =>
       req<{ conciliadas: number; saltadas: number; bajaExcluidas: number }>(`/api/conciliacion/${extractoId}/confirmar-sugeridas`, { method: 'POST', body: JSON.stringify({}) }),
@@ -1369,6 +1416,12 @@ export type RequerimientoLinea = {
   notas: string | null;
 };
 
+// Pago de una OC derivado de sus movimientos de caja (backend lib/pagoOc.ts).
+// estadoPago de la fila se mantiene en sync con esto; `pago` trae además el saldo.
+export type PagoOc = {
+  objetivo: number; pagado: number; saldo: number;
+  estadoPago: 'pendiente' | 'parcial' | 'pagada'; movimientos: number; ultimaFecha: string | null;
+};
 export type OrdenCompra = {
   id: string;
   numero: string;
@@ -1417,7 +1470,7 @@ export type OrdenCompra = {
   pdfNasPath: string | null;
   cotizacionNasPath: string | null;
   comprobantePagoNasPath: string | null;
-  estadoPago: 'pendiente' | 'pagada';
+  estadoPago: 'pendiente' | 'parcial' | 'pagada';
   pagadoEn: string | null;
   pagadoPorEmail: string | null;
   gastoId: string | null;
@@ -2134,7 +2187,12 @@ export type Movimiento = {
   anulado?: boolean;
   tipoCambio?: string | null;
   montoBase?: string | null;
+  adjuntos?: number; // nº de sustentos adjuntos (voucher/boleta/constancia)
   createdAt: string;
+};
+export type AdjuntoMov = {
+  id: string; docTipo: string; nombreArchivo: string | null; nasPath: string;
+  fecha: string | null; subidoPor: string | null; createdAt: string;
 };
 export type MovimientoInput = {
   fecha: string;
@@ -2174,13 +2232,45 @@ export type CajaRow = {
   cuentaId: string; estado: 'abierta' | 'cerrada'; fechaApertura: string; fechaCierre: string | null; notas: string | null;
   entregado: number; rendido: number; docs: number; saldo: number;
 };
+// Cuenta de tipo caja que NO tiene una caja con encargado/rendición detrás: nadie la vigila
+export type CuentaCajaSinControl = {
+  cuentaId: string; codigo: string; descripcion: string | null; cuentaContable: string | null;
+  entregado: number; rendido: number; docs: number; saldo: number;
+  enRojo: boolean; mapeoInvalido: boolean;
+};
 // F2.2 · documento pendiente (CxP/CxC) con saldo derivado de aplicaciones
+export type GastoLineaUI = {
+  id: string; numero: number; descripcion: string; unidad: string | null;
+  cantidad: string; valorUnitario: string; valorVenta: string; igv: string; total: string;
+  cuentaContable: string | null; afectacionIgv: string | null;
+};
+export type AplicacionUI = {
+  id: string; montoAplicado: string; moneda: string; fecha: string | null; estado: string;
+  origenTipo: string | null; origenId: string | null; createdAt: string;
+};
+export type DetraccionUI = {
+  id: string; codigo: string | null; porcentaje: string | null; monto: string;
+  constanciaNumero: string | null; fechaDeposito: string | null; estado: string;
+};
 export type DocumentoPendiente = {
   id: string; tipo: 'cxp' | 'cxc'; terceroRuc: string | null; terceroRazon: string | null;
   docTipo: string | null; docSerie: string | null; docNumero: string | null;
   fechaEmision: string; fechaVenc: string | null; moneda: string;
   montoOriginal: string; saldoPendiente: string; estado: 'abierto' | 'parcial' | 'cancelado';
   obraId: string | null; docOrigenTipo: string | null; docOrigenId: string | null;
+};
+
+export type TableroAgingItem = {
+  id: string; tercero: string; doc: string; obra: string | null;
+  venc: string | null; saldo: number; tramo: 'corriente' | 'v30' | 'v60' | 'mas60'; dias: number;
+};
+export type TableroAgingLado = { corriente: number; v30: number; v60: number; mas60: number; total: number; items: TableroAgingItem[] };
+export type TableroContable = {
+  periodo: string; periodoAnterior: string; corte: string;
+  aging: { cxc: TableroAgingLado; cxp: TableroAgingLado };
+  proyeccion: { saldoHoy: number; puntos: { dias: number; cobros: number; pagos: number; saldo: number }[] };
+  conciliacion: { cuentaId: string; cuenta: string; conciliado: number; partidas: number; pendiente: number; total: number }[];
+  gastoPorCuenta: { cuenta: string; actual: number; anterior: number }[];
 };
 
 // ─── Finanzas · resumen consolidado (1 request) ───────────────
@@ -2190,10 +2280,12 @@ export type FinanzasResumen = {
   kpis: { ingresosMes: number; egresosMes: number; saldoMes: number; totalCaja: number; porCobrar: number; porPagar: number };
   flujoMensual: { mes: string; ingresos: number; egresos: number }[];
   tesoreria: { cuentas: SaldoCuenta[]; totalCaja: number };
-  porCobrar: { id: string; proyectoId: string; proyectoCodigo: string | null; proyectoNombre: string | null; numero: number; mesPeriodo: string | null; status: string; monto: number }[];
-  porPagar: { id: string; proyectoId: string; proyectoCodigo: string | null; proyectoNombre: string | null; numero: string; estado: string; monto: number }[];
+  // NO son cuentas por cobrar/pagar (eso vive en resumenV2.aging y en kpis): obra devengada sin
+  // comprobante, y órdenes abiertas (compromiso de caja futura, no deuda exigible).
+  valorizacionesPorFacturar: { id: string; proyectoId: string; proyectoCodigo: string | null; proyectoNombre: string | null; numero: number; mesPeriodo: string | null; status: string; monto: number }[];
+  comprometidoOc: { id: string; proyectoId: string; proyectoCodigo: string | null; proyectoNombre: string | null; numero: string; estado: string; monto: number }[];
   garantias: { id: string; proyectoId: string; proyectoCodigo: string | null; proyectoNombre: string | null; tipo: string; banco: string | null; monto: number; vigenciaHasta: string | null }[];
-  totals: { porCobrar: number; porPagar: number; garantias: number };
+  totals: { porCobrar: number; porPagar: number; garantias: number; valorizacionesPorFacturar: number; comprometidoOc: number };
   // Resumen v2 · inbox de acción + proyección + aging + utilidad por proyecto (empresa-wide)
   resumenV2: {
     accion: {
@@ -2366,6 +2458,7 @@ export type ExtractoBancario = { id: string; cuentaId: string | null; banco: str
 export type ExtractoLineaUI = {
   id: string; extractoId: string; fecha: string; descripcion: string | null; referencia: string | null;
   monto: string; moneda: string; estado: string; movimientoId: string | null; score: string | null; confianza: string | null;
+  partidaTipo: string | null; motivo: string | null;
   movimiento: Movimiento | null;
   // F6 · caso de uso clasificado (el sistema propone, Kelly confirma)
   caso: 'itf' | 'cargo_banco' | 'transfer_propia' | 'abono' | 'cargo';
@@ -2373,14 +2466,36 @@ export type ExtractoLineaUI = {
   entradaSugerida: 'ingreso' | 'pago' | 'bancario' | null;
 };
 export type ConciliacionMetricas = { periodo: string | null; total: number; conciliado: number; pendiente: number; diferencia: number; ignorado: number; pctConciliado: number; diferenciaNeta: number; agingMaxDias: number };
-export type PartidaConcil = { id: string; fecha: string; desc: string | null; monto: number; clase: string; aging: number };
+// Tipos de partida conciliatoria · deben coincidir con PARTIDA_TIPOS del schema
+export const PARTIDA_TIPOS = [
+  ['deposito_transito', 'Depósito en tránsito'],
+  ['cheque_no_cobrado', 'Cheque girado no cobrado'],
+  ['cargo_banco_no_registrado', 'Cargo del banco no registrado'],
+  ['abono_no_registrado', 'Abono no registrado'],
+  ['error_banco', 'Error del banco'],
+  ['error_erp', 'Error nuestro'],
+  ['no_corresponde', 'No corresponde a esta cuenta'],
+  ['otro', 'Otro'],
+] as const;
+export type PartidaTipo = (typeof PARTIDA_TIPOS)[number][0];
+export type PartidaConcil = {
+  id: string; fecha: string; desc: string | null; ref?: string | null; monto: number;
+  tipo: string; tipificada?: boolean; motivo?: string | null; aging: number;
+};
 export type ConciliacionResumen = {
   cuenta: { id: string; codigo: string; descripcion: string | null; banco: string | null; cuentaContable: string | null };
   periodo: string;
+  corte: string;
   kpis: { saldoBanco: number; saldoLibro: number; diferencia: number; estado: 'cuadrado' | 'descuadrado'; partidasLibroPendientes: number; movimientosBancoPendientes: number };
+  // El acta: la aritmética que un contador espera ver, y si cierra o no
+  acta: {
+    saldoBanco: number; menosLibroNoBanco: number; masBancoNoLibro: number; saldoLibro: number;
+    desfaseApertura: number; cuadra: boolean; aperturaCargada: boolean; apertura: number;
+    sinTipificar: number; mesesSinExtracto: string[]; diagnostico: string | null;
+  };
   saldoExtracto: { viaColumna: number | null; viaMovimientos: number | null; usado: number; estimado: boolean; inconsistente: boolean; oficial: number | null; lecturaPerdida: number | null };
   partidas: { libroNoBanco: PartidaConcil[]; bancoNoLibro: PartidaConcil[] };
-  calidad: { total: number; conciliados: number; pendientes: number; pctConciliado: number };
+  calidad: { total: number; conciliados: number; pendientes: number; partidas: number; duplicados: number; pctConciliado: number };
 };
 export type ReporteSombra = {
   periodo: string;

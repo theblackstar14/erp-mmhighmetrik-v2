@@ -27,6 +27,22 @@ export interface EeccParseResult {
   latencyMs: number;
 }
 
+/**
+ * El BCP entrega el estado de cuenta envuelto en marcas de cola de impresión:
+ *   $BOP$%PDF-1.5 … %%EOF
+$EOP$$BOP$$EOP$
+ * Con esos bytes de más, NINGÚN lector abre el archivo ("No /Root object! - Is this really a
+ * PDF?"). El PDF real va del primer %PDF- al último %%EOF: recortarlo es todo lo que hace falta.
+ * Si no encuentra las marcas devuelve el buffer tal cual (que falle quien lo use, con su mensaje).
+ */
+export function recortarEnvoltorioPdf(buf: Buffer): Buffer {
+  const ini = buf.indexOf('%PDF-');
+  const fin = buf.lastIndexOf('%%EOF');
+  if (ini < 0 || fin < 0 || fin < ini) return buf;
+  const corte = fin + '%%EOF'.length;
+  return ini === 0 && corte === buf.length ? buf : buf.subarray(ini, corte);
+}
+
 const PROMPT = `Eres parser de estados de cuenta bancarios del BCP (Perú). Del PDF adjunto extrae JSON ESTRICTO:
 {
   "resumen": { "saldoAnterior": number, "saldoFinal": number },
@@ -40,6 +56,8 @@ REGLAS CRÍTICAS:
   OJO: H NO es el "SALDO PROMEDIO" (columna vecina). Verifica: A + abonos - cargos = H.
 - Extrae TODAS las filas de movimiento del estado de cuenta (suelen ser ~200). NO omitas ninguna, NO resumas.
 - monto: si el número termina en "-" es CARGO (débito) → NEGATIVO. Si no tiene signo es ABONO (crédito) → POSITIVO.
+- OJO con los montos menores a 1: el BCP los imprime SIN el cero (".10-" = -0.10, ".05-" = -0.05).
+  Son los ITF chicos; si los omites el total casi cuadra y el error pasa desapercibido.
 - El año del periodo está en la cabecera del estado (DD-MM → ese año).
 - Devuelve SOLO el JSON, sin markdown.`;
 
@@ -49,9 +67,10 @@ export async function parseEeccBcp(pdfBuffer: Buffer, anioDefault = 2026): Promi
     model: env.GEMINI_MODEL,
     generationConfig: { maxOutputTokens: 65536, temperature: 0, responseMimeType: 'application/json' },
   });
+  const limpio = recortarEnvoltorioPdf(pdfBuffer);
   const t0 = Date.now();
   const result = await model.generateContent([
-    { inlineData: { mimeType: 'application/pdf', data: pdfBuffer.toString('base64') } },
+    { inlineData: { mimeType: 'application/pdf', data: limpio.toString('base64') } },
     PROMPT,
   ]);
   const latencyMs = Date.now() - t0;

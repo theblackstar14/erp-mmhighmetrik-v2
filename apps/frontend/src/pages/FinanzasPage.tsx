@@ -5,20 +5,23 @@ import {
   Building2,
   Check,
   Download,
+  Paperclip,
   Plus,
+  Trash2,
   Receipt,
   Search,
   ShieldCheck,
   Wallet,
   X,
 } from 'lucide-react';
-import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { type FinanzasResumen, type GastoInput, type ConciliacionResumen, type PartidaConcil, type CpeBorrador, type CajaRow, type CuentaBancaria, type ProvisionRow, type CostosObra, type ExtractoLineaUI, api } from '@/lib/api.js';
+import { type FinanzasResumen, type GastoInput, type ConciliacionResumen, type PartidaConcil, type CpeBorrador, type CajaRow, type CuentaBancaria, type ProvisionRow, type CostosObra, type ExtractoLineaUI, type Movimiento, PARTIDA_TIPOS, api } from '@/lib/api.js';
 import { cn, fmtPEN } from '@/lib/utils.js';
 import { CuentaContableSelect } from '@/components/contabilidad/CuentaContableSelect.js';
 import { invalidateResumen } from '@/lib/invalidate.js';
 import { FinanzasTab } from '@/components/proyectos/tabs/FinanzasTab.js';
+import { TableroContable } from '@/components/finanzas/TableroContable.js';
 
 import { Skel, SkelCards, SkelRows, TabFade } from '@/components/ui/Skeleton.js';
 import { EmittingOverlay } from '@/components/ui/EmittingOverlay.js';
@@ -516,6 +519,7 @@ function Pager({ page, totalPages, count, per, onPage }: { page: number; totalPa
 
 // ─── Movimientos / Gastos globales ───────────────────────────
 function GlobalLedger({ proyectoId, proyectos, kind }: { proyectoId: string; proyectos: { id: string; codigo: string; nombre: string }[]; kind: 'movimientos' | 'gastos' }) {
+  const qc = useQueryClient();
   const isMov = kind === 'movimientos';
   const movQ = useQuery({ queryKey: ['mov-global', proyectoId], queryFn: () => api.finanzas.listMovimientosGlobal(proyectoId), enabled: isMov });
   const gasQ = useQuery({ queryKey: ['gas-global', proyectoId], queryFn: () => api.finanzas.listGastosGlobal(proyectoId), enabled: !isMov });
@@ -523,6 +527,9 @@ function GlobalLedger({ proyectoId, proyectos, kind }: { proyectoId: string; pro
   const [busca, setBusca] = useState('');
   const [filt, setFilt] = useState<'todos' | 'Ingreso' | 'Egreso'>('todos');
   const [gastoSel, setGastoSel] = useState<string | null>(null);
+  const [adjMov, setAdjMov] = useState<Movimiento | null>(null);
+  // Pagar una compra desde su propio detalle (antes había que ir a Caja y teclear el RUC)
+  const [pagarGasto, setPagarGasto] = useState<MovV2Prefill | null>(null);
   const [page, setPage] = useState(0);
   const [anio, setAnio] = useState('');
   const [mes, setMes] = useState('');
@@ -554,11 +561,12 @@ function GlobalLedger({ proyectoId, proyectos, kind }: { proyectoId: string; pro
     const movPageSafe = Math.min(page, movTotalPages - 1);
     const movsPage = movs.slice(movPageSafe * PAGE, movPageSafe * PAGE + PAGE);
     const csv = () => {
-      const head = ['Fecha', 'Tipo', 'Comprobante', 'Concepto', 'Contraparte', 'Proyecto', 'Monto'];
+      const head = ['Fecha', 'Tipo', 'Comprobante', 'Concepto', 'Contraparte', 'Proyecto', 'Monto', 'Sustento'];
       const lines = movs.map((m) => [
         m.fecha, m.tipoMovimiento, [m.tipoComprobante, [m.serie, m.numero].filter(Boolean).join('-')].filter(Boolean).join(' '),
         (m.descripcion ?? '').replace(/[\n;]/g, ' '), m.clienteNombre ?? '', (m.proyectoId ? pm.get(m.proyectoId) ?? '' : ''),
         (m.tipoMovimiento === 'Ingreso' ? '' : '-') + Number(m.monto).toFixed(2),
+        m.adjuntos ? `${m.adjuntos} adjunto(s)` : 'SIN SUSTENTO',
       ].map((c) => `"${String(c).replace(/"/g, '""')}"`).join(';'));
       const blob = new Blob(['﻿' + [head.join(';'), ...lines].join('\n')], { type: 'text/csv;charset=utf-8' });
       const a = document.createElement('a');
@@ -595,7 +603,7 @@ function GlobalLedger({ proyectoId, proyectos, kind }: { proyectoId: string; pro
             <>
             <div className="overflow-x-auto">
               <table className="w-full">
-                <thead><tr className="border-b border-line bg-bg-sunken">{['Fecha', 'Tipo', 'Comprobante', 'Concepto', 'Contraparte', 'Obra', 'Monto'].map((h, i) => <th key={i} className={cn('px-3 py-2 font-mono text-[10px] uppercase tracking-wider text-ink-4', i === 6 ? 'text-right' : 'text-left')}>{h}</th>)}</tr></thead>
+                <thead><tr className="border-b border-line bg-bg-sunken">{['Fecha', 'Tipo', 'Comprobante', 'Concepto', 'Contraparte', 'Obra', 'Monto', 'Sustento'].map((h, i) => <th key={i} className={cn('px-3 py-2 font-mono text-[10px] uppercase tracking-wider text-ink-4', i === 6 ? 'text-right' : i === 7 ? 'text-center' : 'text-left')}>{h}</th>)}</tr></thead>
                 <tbody>
                   {movsPage.map((m) => {
                     const ing = m.tipoMovimiento === 'Ingreso';
@@ -609,6 +617,13 @@ function GlobalLedger({ proyectoId, proyectos, kind }: { proyectoId: string; pro
                         <td className="px-3 py-1.5 text-[11.5px] text-ink-3 max-w-[150px] truncate">{m.clienteNombre ?? '—'}</td>
                         <td className="px-3 py-1.5 text-[11px] font-mono text-ink-3">{m.proyectoId ? pm.get(m.proyectoId) ?? '—' : 'Oficina'}</td>
                         <td className={cn('px-3 py-1.5 text-[11px] font-mono tabular-nums text-right font-semibold whitespace-nowrap', ing ? 'text-ok' : 'text-warn-ink')}>{ing ? '+' : '−'}{fmtPEN(Number(m.monto))}</td>
+                        <td className="px-3 py-1.5 text-center">
+                          <button onClick={() => setAdjMov(m)} title={m.adjuntos ? `${m.adjuntos} adjunto(s)` : 'Sin sustento · adjuntar'}
+                            className={cn('inline-flex items-center gap-0.5 h-6 px-1.5 rounded text-[10.5px] font-medium hover:bg-bg-sunken',
+                              m.adjuntos ? 'text-emerald-600' : 'text-ink-4')}>
+                            <Paperclip className="h-3.5 w-3.5" />{m.adjuntos || ''}
+                          </button>
+                        </td>
                       </tr>
                     );
                   })}
@@ -619,6 +634,7 @@ function GlobalLedger({ proyectoId, proyectos, kind }: { proyectoId: string; pro
             </>
           )}
         </div>
+        {adjMov && <AdjuntosMovModal mov={adjMov} onClose={() => setAdjMov(null)} />}
       </div>
     );
   }
@@ -697,7 +713,31 @@ function GlobalLedger({ proyectoId, proyectos, kind }: { proyectoId: string; pro
         )}
       </div>
       <p className="text-[10.5px] text-ink-4">Click en una compra para ver sus ítems de inventario + valuación. Para registrar con detalle usa el módulo por obra.</p>
-      {gastoSel && <GastoItemsModal gastoId={gastoSel} onClose={() => setGastoSel(null)} />}
+      {gastoSel && (
+        <GastoItemsModal
+          gastoId={gastoSel}
+          onClose={() => setGastoSel(null)}
+          onPagar={(d) => {
+            setGastoSel(null);
+            setPagarGasto({
+              entrada: 'pago', monto: d.saldo, ruc: d.ruc, contraparte: d.razon,
+              aplicarDocumentoId: d.documentoId, descripcion: `Pago ${d.etiqueta} · ${d.razon ?? ''}`.trim().slice(0, 250),
+            });
+          }}
+        />
+      )}
+      {pagarGasto && (
+        <MovModalV2
+          proyectos={proyectos}
+          defaultProyecto={proyectoId}
+          prefill={pagarGasto}
+          onClose={() => {
+            setPagarGasto(null);
+            qc.invalidateQueries({ queryKey: ['gas-global'] });
+            qc.invalidateQueries({ queryKey: ['mov-global'] });
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -1097,6 +1137,7 @@ function CajaBancosHub({ proyectoId, proyectos }: { proyectoId: string; proyecto
 function CajasView({ proyectos }: { proyectos: { id: string; codigo: string; nombre: string }[] }) {
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ['cajas'], queryFn: () => api.finanzas.listCajas() });
+  const sinControl = q.data?.sinControl ?? [];
   const cuentasQ = useQuery({ queryKey: ['cuentas'], queryFn: () => api.finanzas.listCuentas() });
   const bancos = (cuentasQ.data?.cuentas ?? []).filter((c) => c.activo && c.tipo !== 'caja');
   const cajas = q.data?.cajas ?? [];
@@ -1138,6 +1179,39 @@ function CajasView({ proyectos }: { proyectos: { id: string; codigo: string; nom
           </div>
         )}
       </div>
+      {/* Cuentas de tipo caja sin caja detrás: plata sin encargado ni rendición. Antes no salían
+          en ningún lado y una llegó a −S/ 800 sin que nadie se enterara. */}
+      {sinControl.length > 0 && (
+        <div className="rounded-lg border border-amber-300/70 bg-amber-50/60 dark:bg-amber-950/20 overflow-hidden">
+          <div className="px-3.5 py-2 border-b border-amber-300/50 text-[11.5px] font-semibold text-amber-900 dark:text-amber-300">
+            {sinControl.length} cuenta(s) de caja sin control de rendición
+            <span className="font-normal"> · tienen plata pero no tienen encargado ni rendición</span>
+          </div>
+          <table className="w-full">
+            <thead><tr className="text-left text-[10px] font-mono uppercase tracking-wider text-ink-4 border-b border-amber-300/40">
+              <th className="px-3 py-1.5">Cuenta</th><th className="px-3 py-1.5">Contable</th>
+              <th className="px-3 py-1.5 text-right">Entregado</th><th className="px-3 py-1.5 text-right">Gastado</th>
+              <th className="px-3 py-1.5 text-right">Saldo</th><th className="px-3 py-1.5">Aviso</th>
+            </tr></thead>
+            <tbody>
+              {sinControl.map((c) => (
+                <tr key={c.cuentaId} className="border-b border-amber-300/25 text-[11.5px]">
+                  <td className="px-3 py-1.5">{c.descripcion ?? c.codigo}<div className="font-mono text-[9.5px] text-ink-4">{c.codigo}</div></td>
+                  <td className="px-3 py-1.5 font-mono text-[11px]">{c.cuentaContable ?? '—'}</td>
+                  <td className="px-3 py-1.5 text-right font-mono tabular-nums">{fmtPEN(c.entregado)}</td>
+                  <td className="px-3 py-1.5 text-right font-mono tabular-nums">{fmtPEN(c.rendido)}</td>
+                  <td className={cn('px-3 py-1.5 text-right font-mono tabular-nums font-semibold', c.enRojo ? 'text-rose-600' : '')}>{fmtPEN(c.saldo)}</td>
+                  <td className="px-3 py-1.5 text-[10.5px]">
+                    {c.enRojo && <div className="text-rose-600">En rojo · falta registrar la entrega de dinero</div>}
+                    {c.mapeoInvalido && <div className="text-amber-700">Cuelga del 104x (bancos) · corrígela en Cuentas</div>}
+                    {!c.enRojo && !c.mapeoInvalido && <span className="text-ink-4">Sin encargado asignado</span>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
       <p className="text-[10.5px] text-ink-4">Los gastos de la caja se registran con "Registrar movimiento" eligiendo la caja en "Sale de" (jalan facturas del proveedor igual que un banco). El libro de cada caja vive en "Libro por cuenta".</p>
       {nueva && <NuevaCajaModal proyectos={proyectos} bancos={bancos} onClose={() => setNueva(false)} onDone={() => { setNueva(false); inval(); }} />}
       {cerrar && <CerrarCajaModal caja={cerrar} bancos={bancos} onClose={() => setCerrar(null)} onDone={() => { setCerrar(null); inval(); }} />}
@@ -1239,6 +1313,10 @@ function TesoreriaConfig() {
 
 // ─── F2.1 · Registro de ventas (valorizaciones con comprobante) ──
 function VentasView({ proyectoId }: { proyectoId: string }) {
+  const qc = useQueryClient();
+  // Espejo de Compras: ver el detalle de la venta y cobrarla desde ahí
+  const [ventaSel, setVentaSel] = useState<string | null>(null);
+  const [cobrar, setCobrar] = useState<MovV2Prefill | null>(null);
   const q = useQuery({ queryKey: ['ventas-global', proyectoId], queryFn: () => api.finanzas.listVentas(proyectoId) });
   const ventas = q.data?.ventas ?? [];
   const st = q.data?.stats;
@@ -1253,7 +1331,7 @@ function VentasView({ proyectoId }: { proyectoId: string }) {
     <div className="space-y-3">
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         <Kpi label="Facturado" value={fmtPEN(st?.total ?? 0)} icon={<Receipt className="h-4 w-4" />} tone="ok" sub={`${st?.count ?? 0} valorizaciones`} />
-        <Kpi label="Por cobrar" value={fmtPEN(st?.porCobrar ?? 0)} icon={<ArrowUpRight className="h-4 w-4" />} tone="info" />
+        <Kpi label="Por cobrar de estas ventas" value={fmtPEN(st?.porCobrar ?? 0)} icon={<ArrowUpRight className="h-4 w-4" />} tone="info" sub="saldo del sub-mayor · el total de la empresa está en Resumen" />
         <Kpi label="Detracción retenida" value={fmtPEN(st?.detraccion ?? 0)} icon={<ShieldCheck className="h-4 w-4" />} tone="warn" sub="cliente deposita al BN" />
         <Kpi label="Retención de garantía" value={fmtPEN(st?.retencion ?? 0)} icon={<ShieldCheck className="h-4 w-4" />} sub="cuenta 12122" />
       </div>
@@ -1271,7 +1349,7 @@ function VentasView({ proyectoId }: { proyectoId: string }) {
               <thead><tr className="border-b border-line bg-bg-sunken">{['Emisión', 'Obra', 'Valo', 'Comprobante', 'Cuenta', 'Base', 'IGV', 'Total', 'Detracción', 'Ret. garantía', 'Estado'].map((h, i) => <th key={i} className={cn('px-3 py-2 font-mono text-[10px] uppercase tracking-wider text-ink-4', i >= 5 && i <= 9 ? 'text-right' : 'text-left')}>{h}</th>)}</tr></thead>
               <tbody>
                 {ventas.map((v) => (
-                  <tr key={v.id} className="border-b border-line hover:bg-bg-sunken/30">
+                  <tr key={v.id} onClick={() => setVentaSel(v.id)} className="border-b border-line hover:bg-bg-sunken/30 cursor-pointer">
                     <td className="px-3 py-1.5 text-[11px] font-mono tabular-nums whitespace-nowrap">{String(v.fechaEmision).slice(0, 10)}</td>
                     <td className="px-3 py-1.5 text-[11px] font-mono text-ink-3">{v.proyectoCodigo ?? '—'}</td>
                     <td className="px-3 py-1.5 text-[11px] font-mono">VAL-{String(v.numero).padStart(2, '0')}</td>
@@ -1290,8 +1368,29 @@ function VentasView({ proyectoId }: { proyectoId: string }) {
           </div>
         )}
       </div>
-      <p className="text-[10.5px] text-ink-4">Registro 14.1 · valorizaciones facturadas + ventas standalone (contrato / adicional / directa). El cobro se registra en Caja y bancos aplicando a la factura.</p>
+      <p className="text-[10.5px] text-ink-4">Registro 14.1 · valorizaciones facturadas + ventas standalone (contrato / adicional / directa). Click en una venta para ver su cuenta por cobrar y registrar el cobro.</p>
       {nueva && <VentaModal onClose={() => setNueva(false)} />}
+      {ventaSel && (
+        <VentaDetalleModal
+          ventaId={ventaSel}
+          onClose={() => setVentaSel(null)}
+          onCobrar={(d) => {
+            setVentaSel(null);
+            setCobrar({
+              entrada: 'ingreso', monto: d.saldo, ruc: d.ruc, contraparte: d.razon,
+              aplicarDocumentoId: d.documentoId, descripcion: `Cobro ${d.etiqueta}${d.razon ? ` · ${d.razon}` : ''}`.slice(0, 250),
+            });
+          }}
+        />
+      )}
+      {cobrar && (
+        <MovModalV2
+          proyectos={[]}
+          defaultProyecto={proyectoId}
+          prefill={cobrar}
+          onClose={() => { setCobrar(null); qc.invalidateQueries({ queryKey: ['ventas-global'] }); qc.invalidateQueries({ queryKey: ['mov-global'] }); }}
+        />
+      )}
     </div>
   );
 }
@@ -1571,6 +1670,88 @@ function SaldoObraBox({ c, clase }: { c: CostosObra; clase: 'CD' | 'GG_OBRA' | '
   );
 }
 
+// ─── Sustento documental del movimiento · voucher / boleta / constancia ──────
+// Reusa documento_adjunto (entidadTipo='movimiento') · archivo al NAS, fila en DB.
+const DOC_TIPOS_MOV: [string, string][] = [
+  ['voucher', 'Voucher / transferencia'],
+  ['factura', 'Factura'],
+  ['boleta', 'Boleta'],
+  ['comprobante_pago', 'Otro comprobante de pago'],
+  ['constancia', 'Constancia de detracción'],
+  ['otro', 'Otro'],
+];
+
+function AdjuntosMovModal({ mov, onClose }: { mov: Movimiento; onClose: () => void }) {
+  const qc = useQueryClient();
+  const [docTipo, setDocTipo] = useState('voucher');
+  const [err, setErr] = useState<string | null>(null);
+  const q = useQuery({ queryKey: ['mov-adj', mov.id], queryFn: () => api.finanzas.listAdjuntosMov(mov.id) });
+  const adjuntos = q.data?.adjuntos ?? [];
+  const inval = () => { qc.invalidateQueries({ queryKey: ['mov-adj', mov.id] }); qc.invalidateQueries({ queryKey: ['mov-global'] }); };
+  const subir = useMutation({
+    mutationFn: (file: File) => api.finanzas.uploadAdjuntoMov(mov.id, file, docTipo),
+    onSuccess: () => { setErr(null); inval(); },
+    onError: (e: Error) => setErr(e.message),
+  });
+  const quitar = useMutation({
+    mutationFn: (adjId: string) => api.finanzas.deleteAdjuntoMov(mov.id, adjId),
+    onSuccess: inval,
+    onError: (e: Error) => setErr(e.message),
+  });
+
+  return createPortal(
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="w-full max-w-lg max-h-[85vh] overflow-y-auto rounded-xl border border-line bg-bg-elev p-5 shadow-xl" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-start justify-between mb-1">
+          <h3 className="text-[15px] font-semibold">Sustento del movimiento</h3>
+          <button onClick={onClose} className="h-7 w-7 rounded inline-flex items-center justify-center text-ink-3 hover:bg-bg-sunken"><X className="h-4 w-4" /></button>
+        </div>
+        <p className="text-[11.5px] text-ink-3 mb-3">
+          {mov.fecha} · {mov.tipoMovimiento} · {fmtPEN(Number(mov.monto))}{mov.descripcion ? ` · ${mov.descripcion}` : ''}
+        </p>
+
+        {q.isLoading ? <SkelRows rows={2} />
+          : adjuntos.length === 0 ? <div className="rounded-md border border-dashed border-line py-5 text-center text-[11.5px] text-ink-4">Sin sustento adjunto</div>
+          : (
+          <ul className="rounded-md border border-line divide-y divide-line/40 mb-3">
+            {adjuntos.map((a) => (
+              <li key={a.id} className="flex items-center gap-2 px-3 py-2 text-[11.5px]">
+                <Paperclip className="h-3.5 w-3.5 text-ink-4 shrink-0" />
+                <a href={api.finanzas.adjuntoMovUrl(mov.id, a.id)} target="_blank" rel="noreferrer" className="flex-1 min-w-0 truncate text-primary hover:underline">
+                  {(a.nombreArchivo ?? 'archivo').replace(/^\d+_/, '')}
+                </a>
+                <span className="text-[10px] text-ink-4 shrink-0">{DOC_TIPOS_MOV.find(([v]) => v === a.docTipo)?.[1] ?? a.docTipo}</span>
+                <button onClick={() => quitar.mutate(a.id)} disabled={quitar.isPending} title="Desligar (el archivo queda en el NAS)"
+                  className="h-6 w-6 rounded inline-flex items-center justify-center text-ink-4 hover:text-destructive hover:bg-bg-sunken disabled:opacity-40">
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        <div className="space-y-2 pt-1">
+          <label className="block">
+            <span className="text-[10.5px] font-mono uppercase tracking-wider text-ink-4">Tipo de documento</span>
+            <select value={docTipo} onChange={(e) => setDocTipo(e.target.value)} className="mt-1 h-8 px-2 rounded-md border border-line bg-bg-elev text-[12px] w-full">
+              {DOC_TIPOS_MOV.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </select>
+          </label>
+          <label className="block">
+            <span className="text-[10.5px] font-mono uppercase tracking-wider text-ink-4">Adjuntar archivo</span>
+            <input type="file" accept=".pdf,.jpg,.jpeg,.png,.webp" disabled={subir.isPending}
+              onChange={(e) => { const f = e.target.files?.[0]; if (f) subir.mutate(f); e.target.value = ''; }}
+              className="mt-1 block w-full text-[11.5px] text-ink-3 file:mr-3 file:h-8 file:rounded-md file:border-0 file:bg-primary file:px-3 file:text-[11.5px] file:font-medium file:text-primary-foreground hover:file:opacity-90 disabled:opacity-50" />
+          </label>
+          {subir.isPending && <div className="text-[11px] text-ink-3">Subiendo al NAS…</div>}
+          {err && <div className="text-[11px] text-destructive">{err}</div>}
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 // ═══ F5.3 · MovModalV2 · formulario del mockup (confirmado por Kelly/Mario) · BETA en paralelo ═══
 // Steps Documento/Proveedor/Detalle/Tributos/Pago/Destino + sidebar Totales/Se registra.
 // Cubre compra y gasto completos (líneas con partida+cuenta, detracción por código con constancia,
@@ -1586,6 +1767,8 @@ type MovV2Prefill = {
   // F6 · «Registrar desde extracto»: la línea del banco precarga el formulario y elige la entrada
   entrada?: 'compra' | 'gasto' | 'pago' | 'bancario' | 'ingreso';
   fecha?: string; monto?: number; numOperacion?: string | null; cuentaId?: string | null; descripcion?: string | null;
+  // «Pagar» desde el detalle de una compra: tercero + el documento exacto que se está pagando
+  ruc?: string | null; contraparte?: string | null; aplicarDocumentoId?: string | null;
 };
 
 function MovModalV2({ proyectos, defaultProyecto, onClose, prefill, onRegistrado }: {
@@ -1642,7 +1825,7 @@ function MovModalV2({ proyectos, defaultProyecto, onClose, prefill, onRegistrado
     fecha: prefill?.fecha ?? hoy,
     monto: prefill?.monto != null ? String(Math.abs(prefill.monto)) : '',
     cuentaId: prefill?.cuentaId ?? '', cuentaDestinoId: '',
-    numOperacion: prefill?.numOperacion ?? '', ruc: '', contraparte: '',
+    numOperacion: prefill?.numOperacion ?? '', ruc: prefill?.ruc ?? '', contraparte: prefill?.contraparte ?? '',
     descripcion: prefill?.descripcion ?? '',
   });
   const biset = (p: Partial<typeof bi>) => setBi((s) => ({ ...s, ...p }));
@@ -1657,8 +1840,21 @@ function MovModalV2({ proyectos, defaultProyecto, onClose, prefill, onRegistrado
     enabled: esPagoIngreso && pendTerm.trim().length >= 3,
   });
   const docsPend = pendQ.data?.documentos ?? [];
+  // Pagar desde el detalle de una compra: marca ese documento con el monto del pago, una sola vez.
+  const docPrefijado = useRef(false);
+  useEffect(() => {
+    if (docPrefijado.current || !prefill?.aplicarDocumentoId || !docsPend.length) return;
+    const d = docsPend.find((x) => x.id === prefill.aplicarDocumentoId);
+    if (!d) return;
+    docPrefijado.current = true;
+    setAplicSel({ [d.id]: String(Math.min(Number(d.saldoPendiente), parseFloat(bi.monto) || Number(d.saldoPendiente))) });
+  }, [docsPend, prefill?.aplicarDocumentoId, bi.monto]);
   const apList = Object.entries(aplicSel).map(([documentoPendienteId, m]) => ({ documentoPendienteId, monto: parseFloat(m) || 0 })).filter((a) => a.monto > 0);
   const totalAplicado = apList.reduce((s, a) => s + a.monto, 0);
+
+  // Sustento documental · obligatorio en todo egreso que sale de una cuenta de banco.
+  const [sustento, setSustento] = useState<File | null>(null);
+  const [sustentoTipo, setSustentoTipo] = useState('voucher');
 
   const [error, setError] = useState<string | null>(null);
   const [emitting, setEmitting] = useState(false);
@@ -1676,11 +1872,19 @@ function MovModalV2({ proyectos, defaultProyecto, onClose, prefill, onRegistrado
   // ── OC 3-way (idéntica precarga que V1, pero las líneas entran EDITABLES al detalle) ──
   const [ocSel, setOcSel] = useState('');
   const [ocNumero, setOcNumero] = useState('');
-  const ocsQ = useQuery({ queryKey: ['ocs-abiertas'], queryFn: () => api.logistica.listOcs(), enabled: esCompraGasto });
+  const ocsQ = useQuery({ queryKey: ['ocs-abiertas'], queryFn: () => api.logistica.listOcs(), enabled: esCompraGasto || entrada === 'pago' });
   const ocsAbiertas = useMemo(
     () => (ocsQ.data?.ordenes ?? []).filter((o) => ['aprobada', 'emitida', 'en_transito', 'entregada'].includes(o.estado) && !o.gastoId),
     [ocsQ.data],
   );
+  // Pagar una OC desde Tesorería: el movimiento lleva ordenCompraId y el backend deriva su
+  // estado de pago (antes la OC se quedaba en "Por pagar" aunque el dinero ya hubiera salido).
+  const [ocPago, setOcPago] = useState('');
+  const ocsPorPagar = useMemo(
+    () => (ocsQ.data?.ordenes ?? []).filter((o) => ['aprobada', 'emitida', 'en_transito', 'entregada'].includes(o.estado) && (o.pago ? o.pago.saldo > 0.005 : o.estadoPago !== 'pagada')),
+    [ocsQ.data],
+  );
+  const ocPagoSel = ocsPorPagar.find((o) => o.id === ocPago) ?? null;
   const elegirOc = async (id: string) => {
     setOcSel(id);
     if (!id) { setOcNumero(''); return; }
@@ -1715,6 +1919,24 @@ function MovModalV2({ proyectos, defaultProyecto, onClose, prefill, onRegistrado
       setProv((s) => ({ ...s, fuente: 'no-encontrado' }));
     } finally {
       setRucBuscando(false);
+    }
+  };
+
+  // El RUC ya traía la razón social en Compras; en Pago/Ingreso había que teclearla a mano.
+  const [rucBiBuscando, setRucBiBuscando] = useState(false);
+  const [rucBiFuente, setRucBiFuente] = useState<string | null>(null);
+  const buscarRucBi = async (ruc: string) => {
+    if (!/^\d{11}$/.test(ruc)) { setRucBiFuente(null); return; }
+    setRucBiBuscando(true);
+    try {
+      const r = await api.catalogos.getRuc(ruc);
+      setRucBiFuente(r.fuente);
+      // no pisa lo que la persona ya escribió a mano
+      biset({ contraparte: bi.contraparte.trim() ? bi.contraparte : r.razonSocial });
+    } catch {
+      setRucBiFuente('no-encontrado');
+    } finally {
+      setRucBiBuscando(false);
     }
   };
 
@@ -1772,14 +1994,68 @@ function MovModalV2({ proyectos, defaultProyecto, onClose, prefill, onRegistrado
   const okDest = true;
   const tcOk = doc.moneda === 'PEN' || parseFloat(doc.tipoCambio) > 0;
   const aplicOk = totalAplicado <= (parseFloat(bi.monto) || 0) + 0.005; // lo aplicado no excede el pago/cobro
-  const okTodo = esCompraGasto
+  const okTodoBase = esCompraGasto
     ? okDoc && okProv && okDet && okPago && tcOk && repartoValido && !(prorratear && pago.estado === 'parcial')
       && (excede + excedeProrrateo <= 0 || sobrecostoOk)
     : parseFloat(bi.monto) > 0 && !!bi.cuentaId && aplicOk
       && (entrada === 'bancario' ? !!bi.cuentaDestinoId && bi.cuentaDestinoId !== bi.cuentaId : !!bi.contraparte.trim());
 
+  // ── un pago tiene que decir QUÉ cancela ──
+  // La naturaleza por defecto de un pago mapea a la 639 (otro gasto). Si el pago aplica a
+  // documentos, el motor la pisa con la cuenta control (4212) y todo bien; pero si no aplica a
+  // nada, el asiento carga un GASTO NUEVO encima del que ya devengó la factura. Antes se podía
+  // guardar así, sin un aviso. Ahora hay que elegir: factura(s), OC, provisión 48 o cuenta manual.
+  const pagoDecidido = entrada !== 'pago' || !!ocPago || pago48 || apList.length > 0 || !!cuentaContra;
+  const montoBi = parseFloat(bi.monto) || 0;
+  // aplicar MENOS de lo que sale del banco deja la diferencia sin destino: hay que reconocerlo
+  const restoSinAplicar = entrada === 'pago' && !ocPago && !pago48 && apList.length > 0
+    ? Math.round((montoBi - totalAplicado) * 100) / 100
+    : 0;
+  const [restoOk, setRestoOk] = useState(false);
+  useEffect(() => { if (restoSinAplicar <= 0.005) setRestoOk(false); }, [restoSinAplicar]);
+
+  // ── sustento: el dinero que sale de un banco necesita su voucher ──
+  // Caja chica / detracciones quedan exentas (el sustento es la boleta del gasto, no el voucher).
+  const cuentaSustentoId = esCompraGasto ? pago.cuentaId : bi.cuentaId;
+  const esBanco = cuentas.find((c) => c.id === cuentaSustentoId)?.tipo !== 'caja';
+  const hayEgreso = esCompraGasto ? pagadoNum > 0 && !prorratear : entrada !== 'ingreso';
+  const sustentoReq = hayEgreso && !!cuentaSustentoId && esBanco;
+  const okTodo = okTodoBase && (!sustentoReq || !!sustento)
+    && pagoDecidido && (restoSinAplicar <= 0.005 || restoOk || !!cuentaContra);
+  // el movimiento ya se creó y solo falló el adjunto: reenviar duplicaría la caja
+  const yaCreado = !!error?.startsWith('Movimiento registrado');
+
+  const sustentoBox = (
+    <div className={cn('rounded-md border p-2.5 space-y-1.5', sustentoReq && !sustento ? 'border-amber-500/60 bg-amber-500/5' : 'border-line')}>
+      <div className="flex items-center gap-2">
+        <span className="text-[10.5px] font-mono uppercase tracking-wider text-ink-4 mr-auto">
+          Sustento del pago {sustentoReq ? '*' : '· opcional'}
+        </span>
+        <select value={sustentoTipo} onChange={(e) => setSustentoTipo(e.target.value)} className="h-7 px-1.5 rounded-md border border-line bg-bg-elev text-[11px]">
+          {DOC_TIPOS_MOV.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+        </select>
+      </div>
+      <input type="file" accept=".pdf,.jpg,.jpeg,.png,.webp" onChange={(e) => setSustento(e.target.files?.[0] ?? null)}
+        className="block w-full text-[11.5px] text-ink-3 file:mr-3 file:h-7 file:rounded-md file:border-0 file:bg-primary file:px-3 file:text-[11px] file:font-medium file:text-primary-foreground hover:file:opacity-90" />
+      <p className="text-[10px] text-ink-4">
+        {sustentoReq && !sustento
+          ? 'Todo egreso de cuenta bancaria necesita su voucher o constancia · se guarda en el NAS.'
+          : 'Se guarda en el NAS y queda ligado al movimiento (se puede ver desde el clip de la lista).'}
+      </p>
+    </div>
+  );
+
   const registrar = useMutation({
     mutationFn: async () => {
+      // El movimiento ya existe cuando se sube el sustento: si el NAS falla, el registro NO se
+      // deshace · avisamos y el usuario lo adjunta desde el clip de la lista.
+      const conSustento = async (movId: string | null) => {
+        if (movId && sustento) {
+          try { await api.finanzas.uploadAdjuntoMov(movId, sustento, sustentoTipo); }
+          catch (e) { throw new Error(`Movimiento registrado, pero el sustento no subió: ${(e as Error).message} · adjúntalo desde el clip en la lista.`); }
+        }
+        return movId;
+      };
       if (!esCompraGasto) {
         const monto = parseFloat(bi.monto) || 0;
         // F5.4 · pago/cobro con aplicaciones (F2.2) + provisión 48 + cuenta contra manual (del clásico)
@@ -1788,13 +2064,17 @@ function MovModalV2({ proyectos, defaultProyecto, onClose, prefill, onRegistrado
           fecha: bi.fecha, tipoMovimiento: entrada === 'ingreso' ? 'Ingreso' : 'Egreso', proyectoId: proyectoId || null,
           cuentaId: bi.cuentaId || null, cuentaDestinoId: entrada === 'bancario' ? bi.cuentaDestinoId || null : null,
           subtipo: entrada === 'bancario' ? 'Transferencia entre cuentas' : null,
-          naturalezaContable: entrada === 'bancario' ? 'TRANSFERENCIA' : entrada === 'ingreso' ? 'OTRO_INGRESO' : 'GASTO_OPERATIVO',
+          // un pago que cancela documentos es PAGO_PROVEEDOR (4212), no un gasto nuevo (639)
+          naturalezaContable: entrada === 'bancario' ? 'TRANSFERENCIA'
+            : entrada === 'ingreso' ? 'OTRO_INGRESO'
+            : (ocPago || apList.length > 0) ? 'PAGO_PROVEEDOR' : 'GASTO_OPERATIVO',
           clienteNombre: bi.contraparte || null, monto, subtotal: monto, igv: 0,
           numOperacion: bi.numOperacion || null, descripcion: bi.descripcion || null,
+          ...(entrada === 'pago' && ocPago ? { ordenCompraId: ocPago, subtipo: 'Pago OC', naturalezaContable: 'PAGO_PROVEEDOR' } : {}),
           ...(contraManual ? { cuentaContable: contraManual, cuentaContableOrigen: 'USUARIO' as const } : {}),
           aplicaciones: apList.length && !pago48 ? apList : undefined,
         });
-        return r.movimiento.id as string; // F6 · para conciliar la línea del extracto
+        return conSustento(r.movimiento.id as string); // F6 · para conciliar la línea del extracto
       }
       // F5.4 · prorrateo (solo Gasto sin comprobante): N gastos ligados por la referencia de operación
       if (entrada === 'gasto' && prorratear) {
@@ -1865,7 +2145,7 @@ function MovModalV2({ proyectos, defaultProyecto, onClose, prefill, onRegistrado
           clienteNombre: prov.razon || null, numOperacion: pago.numOperacion || null,
           gastoId: gasto.id, descripcion: `Pago ${sinCpe ? 'gasto' : `${doc.serie}-${doc.numero}`} · ${prov.razon}`.slice(0, 250),
         });
-        return rm.movimiento.id as string;
+        return conSustento(rm.movimiento.id as string);
       }
       return null;
     },
@@ -1876,6 +2156,9 @@ function MovModalV2({ proyectos, defaultProyecto, onClose, prefill, onRegistrado
         invalidateResumen(qc);
         qc.invalidateQueries({ queryKey: ['gas-global'] });
         qc.invalidateQueries({ queryKey: ['mov-global'] });
+        qc.invalidateQueries({ queryKey: ['ocs-abiertas'] });
+        qc.invalidateQueries({ queryKey: ['fin-oc-queue'] });
+        qc.invalidateQueries({ queryKey: ['logistica-ocs'] });
         qc.invalidateQueries({ queryKey: ['costos-obra'] });
         onClose();
       }, 950);
@@ -1936,26 +2219,64 @@ function MovModalV2({ proyectos, defaultProyecto, onClose, prefill, onRegistrado
                       : <Field label="Monto"><input type="number" step="0.01" className={cn(inputCls, 'font-mono')} value={bi.monto} onChange={(e) => biset({ monto: e.target.value })} /></Field>}
                     {entrada === 'bancario' && <Field label="Monto"><input type="number" step="0.01" className={cn(inputCls, 'font-mono')} value={bi.monto} onChange={(e) => biset({ monto: e.target.value })} /></Field>}
                     {esPagoIngreso && <>
-                      <Field label="RUC" right="jala facturas pendientes"><input className={cn(inputCls, 'font-mono')} maxLength={11} value={bi.ruc} onChange={(e) => biset({ ruc: e.target.value.replace(/\D/g, '') })} placeholder="20XXXXXXXXX" /></Field>
+                      <Field label="RUC" right={rucBiBuscando ? 'buscando…' : rucBiFuente === 'sunat' ? 'de SUNAT' : rucBiFuente === 'maestro' ? 'del maestro' : rucBiFuente === 'no-encontrado' ? 'no encontrado' : 'jala facturas pendientes'}>
+                        <input className={cn(inputCls, 'font-mono')} maxLength={11} value={bi.ruc}
+                          onChange={(e) => { const v = e.target.value.replace(/\D/g, ''); biset({ ruc: v }); if (v.length === 11) void buscarRucBi(v); }}
+                          onBlur={(e) => void buscarRucBi(e.target.value)} placeholder="20XXXXXXXXX" />
+                      </Field>
                       <Field label={entrada === 'ingreso' ? 'Cliente *' : 'Proveedor / tercero *'}><input className={inputCls} value={bi.contraparte} onChange={(e) => biset({ contraparte: e.target.value })} placeholder="razón social" /></Field>
                     </>}
                     <Field label="N° operación"><input className={cn(inputCls, 'font-mono')} value={bi.numOperacion} onChange={(e) => biset({ numOperacion: e.target.value })} /></Field>
                     <Field label="Descripción"><input className={inputCls} value={bi.descripcion} onChange={(e) => biset({ descripcion: e.target.value })} /></Field>
                   </div>
                   {entrada === 'pago' && (
+                    <div className="rounded-md border border-line p-2.5 space-y-1.5">
+                      <Field label="¿Paga una orden de compra / servicio?" right={ocsPorPagar.length ? `${ocsPorPagar.length} por pagar` : undefined}>
+                        <select className={inputCls} value={ocPago} onChange={(e) => {
+                          const id = e.target.value;
+                          setOcPago(id);
+                          const oc = ocsPorPagar.find((o) => o.id === id);
+                          if (oc) {
+                            setAplicSel({}); setPago48(false);
+                            biset({
+                              monto: String(oc.pago ? oc.pago.saldo : Number(oc.montoNetoPagar ?? oc.total)),
+                              contraparte: oc.proveedor?.razonSocial ?? '', ruc: oc.proveedor?.ruc ?? '',
+                              descripcion: `Pago ${oc.numero}`,
+                            });
+                            if (oc.proyectoId) setProyectoId(oc.proyectoId);
+                          }
+                        }}>
+                          <option value="">No · pago suelto</option>
+                          {ocsPorPagar.map((o) => (
+                            <option key={o.id} value={o.id}>
+                              {o.numero}{o.concepto === 'SERVICIO' ? ' (OS)' : ''} · {(o.proveedor?.razonSocial ?? '').slice(0, 24)} · saldo {fmtPEN(o.pago ? o.pago.saldo : Number(o.montoNetoPagar ?? o.total))}
+                            </option>
+                          ))}
+                        </select>
+                      </Field>
+                      {ocPagoSel && (
+                        <p className="text-[10px] text-ink-4">
+                          Objetivo {fmtPEN(ocPagoSel.pago?.objetivo ?? Number(ocPagoSel.montoNetoPagar ?? ocPagoSel.total))} ·
+                          pagado {fmtPEN(ocPagoSel.pago?.pagado ?? 0)}. Al registrar, la {ocPagoSel.concepto === 'SERVICIO' ? 'OS' : 'OC'} queda pagada
+                          cuando el saldo llegue a cero (si pagas menos, sigue por pagar).
+                        </p>
+                      )}
+                    </div>
+                  )}
+                  {entrada === 'pago' && !ocPago && (
                     <label className="flex items-start gap-2 cursor-pointer rounded-md border border-line p-2.5 text-[11.5px] hover:bg-bg-sunken/50">
                       <input type="checkbox" checked={pago48} onChange={(e) => { setPago48(e.target.checked); if (e.target.checked) setAplicSel({}); }} className="mt-0.5 rounded border-line" />
                       <span><span className="font-semibold">Pago sin factura · provisión 48</span>
                         <span className="block text-[10px] text-ink-4">Carga la 4811 · cuando llegue el comprobante se extorna desde Compras → Provisiones 48.</span></span>
                     </label>
                   )}
-                  {esPagoIngreso && !pago48 && (
+                  {esPagoIngreso && !pago48 && !ocPago && (
                     <Field label="Cuenta contra · manual" right="opcional · si no, la infiere el sistema">
                       <CuentaContableSelect value={cuentaContra} onChange={(cod) => setCuentaContra(cod)} />
                     </Field>
                   )}
                   {/* F2.2 · facturas pendientes del tercero → aplicar el pago/cobro */}
-                  {esPagoIngreso && !pago48 && pendTerm.trim().length >= 3 && (
+                  {esPagoIngreso && !pago48 && !ocPago && pendTerm.trim().length >= 3 && (
                     docsPend.length === 0 ? <div className="text-[10.5px] text-ink-4">Sin facturas {entrada === 'ingreso' ? 'por cobrar' : 'por pagar'} de ese tercero.</div> : (
                     <div className="rounded-md border border-line divide-y divide-line/40 max-h-44 overflow-y-auto">
                       {docsPend.map((d) => (
@@ -1975,6 +2296,25 @@ function MovModalV2({ proyectos, defaultProyecto, onClose, prefill, onRegistrado
                       </div>
                     </div>
                   ))}
+                  {/* Un pago que no dice qué cancela se contabiliza como gasto nuevo: se bloquea. */}
+                  {!pagoDecidido && (
+                    <div className="rounded-md border border-amber-500/60 bg-amber-500/5 p-2.5 text-[11px] text-amber-800 dark:text-amber-300">
+                      <b>Falta decir qué cancela este pago.</b> Marca la factura (o las facturas) de la lista, elige la
+                      orden de compra, usa «pago sin factura · provisión 48», o fija la cuenta contra a mano. Sin eso el
+                      asiento lo cargaría como un gasto nuevo, encima del que ya trajo la compra.
+                    </div>
+                  )}
+                  {restoSinAplicar > 0.005 && (
+                    <label className="flex items-start gap-2 cursor-pointer rounded-md border border-amber-500/60 bg-amber-500/5 p-2.5 text-[11px] text-amber-800 dark:text-amber-300">
+                      <input type="checkbox" checked={restoOk} onChange={(e) => setRestoOk(e.target.checked)} className="mt-0.5 rounded border-line" />
+                      <span>
+                        Aplicas {fmtPEN(totalAplicado)} de {fmtPEN(montoBi)}: quedan <b>{fmtPEN(restoSinAplicar)}</b> sin
+                        asignar a ninguna factura. Si es a propósito (adelanto, pago parcial de algo no registrado),
+                        confírmalo; si no, marca el resto arriba o fija la cuenta contra.
+                      </span>
+                    </label>
+                  )}
+                  {sustentoBox}
                 </SecBox>
               )}
 
@@ -2131,6 +2471,7 @@ function MovModalV2({ proyectos, defaultProyecto, onClose, prefill, onRegistrado
                     <Field label="Fecha de pago" right="≠ emisión permitida"><input type="date" className={inputCls} value={pago.fecha} onChange={(e) => pset({ fecha: e.target.value })} /></Field>
                   </div>
                 )}
+                {pago.estado !== 'pendiente' && !prorratear && sustentoBox}
               </SecBox>
               )}
 
@@ -2219,8 +2560,8 @@ function MovModalV2({ proyectos, defaultProyecto, onClose, prefill, onRegistrado
         <div className="shrink-0 flex items-center gap-3 border-t border-line bg-bg-elev px-5 py-3">
           <span className="text-[11px] text-ink-3 mr-auto">{esCompraGasto ? `${entrada === 'compra' ? 'Compra' : 'Gasto'} · ${lineasCalc.length} línea(s) · ${fmtPEN(total)}` : 'Movimiento de caja'}</span>
           <button onClick={onClose} className="h-9 px-4 rounded-md border border-line text-[12px] hover:bg-bg-sunken">Cancelar</button>
-          <button disabled={!okTodo || registrar.isPending} onClick={() => { setError(null); setEmitting(true); registrar.mutate(); }}
-            className={cn('inline-flex items-center gap-1.5 h-9 px-4 rounded-md bg-primary text-primary-foreground text-[12px] font-medium hover:opacity-90', (!okTodo || registrar.isPending) && 'opacity-50 pointer-events-none')}>
+          <button disabled={!okTodo || registrar.isPending || yaCreado} onClick={() => { setError(null); setEmitting(true); registrar.mutate(); }}
+            className={cn('inline-flex items-center gap-1.5 h-9 px-4 rounded-md bg-primary text-primary-foreground text-[12px] font-medium hover:opacity-90', (!okTodo || registrar.isPending || yaCreado) && 'opacity-50 pointer-events-none')}>
             <Check className="h-3.5 w-3.5" /> Registrar
           </button>
         </div>
@@ -2240,48 +2581,267 @@ function SecBox({ title, children, id }: { title: string; children: React.ReactN
 }
 
 // FX-4 · Compra → sus ítems de inventario + valuación
-function GastoItemsModal({ gastoId, onClose }: { gastoId: string; onClose: () => void }) {
-  const { data, isLoading } = useQuery({ queryKey: ['gasto-items', gastoId], queryFn: () => api.finanzas.gastoItems(gastoId) });
+// Detalle de una compra · lo que de verdad se necesita saber de ella: cuánto se debe, quién
+// pagó qué, su detracción y sus líneas. Antes esta ventana solo mostraba inventario y una
+// factura con S/ 17,896 pendientes decía "no tiene ítems de inventario".
+function GastoItemsModal({ gastoId, onClose, onPagar }: {
+  gastoId: string; onClose: () => void; onPagar?: (d: { gastoId: string; ruc: string | null; razon: string | null; saldo: number; documentoId: string; etiqueta: string }) => void;
+}) {
+  const [tab, setTab] = useState<'cuenta' | 'lineas' | 'inventario'>('cuenta');
+  const detQ = useQuery({ queryKey: ['gasto-detalle', gastoId], queryFn: () => api.finanzas.getGastoDetalle(gastoId) });
+  const invQ = useQuery({ queryKey: ['gasto-items', gastoId], queryFn: () => api.finanzas.gastoItems(gastoId), enabled: tab === 'inventario' });
+  const d = detQ.data;
+  const doc = d?.documento ?? null;
+  const saldo = doc ? Number(doc.saldoPendiente) : 0;
+  const aplicadas = (d?.aplicaciones ?? []).filter((a) => a.estado !== 'anulada');
+  const pagado = aplicadas.reduce((s, a) => s + Number(a.montoAplicado), 0);
+  const etiqueta = [d?.gasto.serie, d?.gasto.numero].filter(Boolean).join('-') || 's/n';
+
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-sm p-4 sm:p-6" onClick={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="w-full max-w-xl max-h-[85vh] overflow-y-auto rounded-xl border border-line bg-bg-elev p-5 shadow-xl">
-        {isLoading || !data ? <div className="text-center py-10 text-[12px] text-ink-3">Cargando...</div> : (
+      <div className="w-full max-w-2xl max-h-[85vh] overflow-y-auto rounded-xl border border-line bg-bg-elev p-5 shadow-xl" onClick={(e) => e.stopPropagation()}>
+        {detQ.isLoading || !d ? <div className="text-center py-10 text-[12px] text-ink-3">Cargando…</div> : (
           <>
             <div className="flex items-start justify-between mb-3">
               <div>
-                <h3 className="text-[15px] font-semibold">{data.gasto.proveedorRazon ?? 'Compra'}</h3>
-                <p className="text-[11px] text-ink-4 mt-0.5">{data.gasto.tipoComprobante} {data.gasto.serie}-{data.gasto.numero} · {data.gasto.fecha}</p>
+                <h3 className="text-[15px] font-semibold">{d.gasto.proveedorRazon ?? 'Sin proveedor'}</h3>
+                <div className="text-[11.5px] text-ink-3">
+                  {d.gasto.tipoComprobante ?? 'Sin comprobante'} {etiqueta} · {String(d.gasto.fecha).slice(0, 10)}
+                  {d.gasto.proveedorRuc && <> · RUC {d.gasto.proveedorRuc}</>}
+                </div>
               </div>
-              <button onClick={onClose} className="h-7 w-7 rounded-md border border-line inline-flex items-center justify-center text-ink-3 hover:bg-bg-sunken"><X className="h-3.5 w-3.5" /></button>
+              <button onClick={onClose} className="h-7 w-7 rounded inline-flex items-center justify-center text-ink-3 hover:bg-bg-sunken"><X className="h-4 w-4" /></button>
             </div>
-            <div className="grid grid-cols-3 gap-2 mb-3 text-[11.5px]">
-              <div><div className="text-ink-4 text-[9.5px] uppercase">Total factura</div><div className="font-mono font-semibold">{fmtPEN(data.valuacion.facturaTotal)}</div></div>
-              <div><div className="text-ink-4 text-[9.5px] uppercase">Inventariable</div><div className="font-mono font-semibold">{fmtPEN(data.valuacion.inventariable)}</div></div>
-              <div><div className="text-ink-4 text-[9.5px] uppercase">Diferencia</div><div className={cn('font-mono font-semibold', Math.abs(data.valuacion.diferencia) > 0.5 ? 'text-amber-600' : 'text-emerald-600')}>{fmtPEN(data.valuacion.diferencia)}</div></div>
+
+            <div className="grid grid-cols-3 gap-2 mb-3">
+              <Mini l="Total" v={fmtPEN(Number(d.gasto.total))} />
+              <Mini l="Pagado" v={fmtPEN(pagado)} />
+              <Mini l="Saldo" v={fmtPEN(saldo)} tone={saldo > 0.005 ? 'warn' : 'ok'} />
             </div>
-            {data.items.length === 0 ? (
-              <div className="text-center py-6 text-[11.5px] text-ink-3">Esta compra no tiene ítems de inventario ligados (servicio, flete, o no inventariable)</div>
+
+            {doc && saldo > 0.005 && onPagar && (
+              <button
+                onClick={() => onPagar({ gastoId, ruc: d.gasto.proveedorRuc, razon: d.gasto.proveedorRazon, saldo, documentoId: doc.id, etiqueta })}
+                className="w-full mb-3 h-9 rounded-md bg-primary text-primary-foreground text-[12px] font-medium hover:opacity-90 inline-flex items-center justify-center gap-1.5">
+                <Wallet className="h-3.5 w-3.5" /> Registrar pago de {fmtPEN(saldo)}
+              </button>
+            )}
+
+            <SegTabs value={tab} onChange={setTab} opts={[
+              { v: 'cuenta', l: 'Cuenta por pagar' },
+              { v: 'lineas', l: 'Líneas', n: d.lineas.length },
+              { v: 'inventario', l: 'Inventario' },
+            ] as const} />
+
+            <div className="mt-3">
+              {tab === 'cuenta' && (
+                <div className="space-y-3">
+                  {!doc ? (
+                    <div className="rounded-md border border-dashed border-line py-5 text-center text-[11.5px] text-ink-4">
+                      Esta compra no generó cuenta por pagar (nota de crédito, rendición, o se registró ya pagada).
+                    </div>
+                  ) : (
+                    <div className="rounded-md border border-line p-3 text-[11.5px] space-y-1">
+                      <div className="flex justify-between"><span className="text-ink-3">Documento</span><span className="font-mono">{[doc.docSerie, doc.docNumero].filter(Boolean).join('-') || 's/n'}</span></div>
+                      <div className="flex justify-between"><span className="text-ink-3">Emisión / vencimiento</span><span className="font-mono">{String(doc.fechaEmision).slice(0, 10)} → {doc.fechaVenc ? String(doc.fechaVenc).slice(0, 10) : '—'}</span></div>
+                      <div className="flex justify-between"><span className="text-ink-3">Original</span><span className="font-mono tabular-nums">{fmtPEN(Number(doc.montoOriginal))}</span></div>
+                      <div className="flex justify-between font-semibold"><span>Saldo</span><span className={cn('font-mono tabular-nums', saldo > 0.005 ? 'text-amber-700' : 'text-emerald-600')}>{fmtPEN(saldo)}</span></div>
+                      <div className="flex justify-between"><span className="text-ink-3">Estado</span><span>{doc.estado}</span></div>
+                    </div>
+                  )}
+                  <div>
+                    <div className="text-[10px] font-mono uppercase tracking-wider text-ink-4 mb-1">Pagos aplicados · {aplicadas.length}</div>
+                    {aplicadas.length === 0 ? <div className="text-[11.5px] text-ink-4">Todavía no se ha pagado nada de esta compra.</div> : (
+                      <table className="w-full text-[11.5px]">
+                        <tbody>
+                          {aplicadas.map((a) => (
+                            <tr key={a.id} className="border-b border-line/50 last:border-0">
+                              <td className="py-1 font-mono text-[10.5px] text-ink-4">{a.fecha ? String(a.fecha).slice(0, 10) : '—'}</td>
+                              <td className="py-1 text-ink-3">{a.origenTipo === 'nota' ? 'Nota de crédito' : 'Pago'}</td>
+                              <td className="py-1 text-right font-mono tabular-nums font-semibold">{fmtPEN(Number(a.montoAplicado))}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                  {d.detraccion && (
+                    <div className="rounded-md border border-line p-3 text-[11.5px] space-y-1">
+                      <div className="text-[10px] font-mono uppercase tracking-wider text-ink-4">Detracción</div>
+                      <div className="flex justify-between"><span className="text-ink-3">Código / tasa</span><span className="font-mono">{d.detraccion.codigo ?? '—'} · {d.detraccion.porcentaje ?? '—'}%</span></div>
+                      <div className="flex justify-between"><span className="text-ink-3">Monto</span><span className="font-mono tabular-nums">{fmtPEN(Number(d.detraccion.monto))}</span></div>
+                      <div className="flex justify-between">
+                        <span className="text-ink-3">Constancia</span>
+                        <span className={cn('font-mono', d.detraccion.constanciaNumero ? '' : 'text-rose-600')}>
+                          {d.detraccion.constanciaNumero ?? 'FALTA · el crédito fiscal queda diferido'}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {tab === 'lineas' && (
+                d.lineas.length === 0 ? <div className="text-center py-6 text-[11.5px] text-ink-3">Esta compra se registró sin líneas (monto total directo).</div> : (
+                  <table className="w-full text-[11.5px]">
+                    <thead><tr className="border-b border-line text-[9.5px] font-mono uppercase text-ink-4">
+                      <th className="text-left py-1">Descripción</th><th className="text-left py-1">Cuenta</th>
+                      <th className="text-right py-1">Cant</th><th className="text-right py-1">V.unit</th><th className="text-right py-1">Total</th>
+                    </tr></thead>
+                    <tbody>
+                      {d.lineas.map((l) => (
+                        <tr key={l.id} className="border-b border-line/50 last:border-0">
+                          <td className="py-1 max-w-[230px] truncate">{l.descripcion}</td>
+                          <td className="py-1 font-mono text-[10.5px] text-ink-3">{l.cuentaContable ?? '—'}</td>
+                          <td className="py-1 text-right font-mono tabular-nums">{Number(l.cantidad)}</td>
+                          <td className="py-1 text-right font-mono tabular-nums">{fmtPEN(Number(l.valorUnitario))}</td>
+                          <td className="py-1 text-right font-mono tabular-nums font-semibold">{fmtPEN(Number(l.total))}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )
+              )}
+
+              {tab === 'inventario' && (
+                invQ.isLoading || !invQ.data ? <div className="text-center py-6 text-[12px] text-ink-3">Cargando…</div> : (
+                  <>
+                    <div className="grid grid-cols-3 gap-2 mb-3 text-[11.5px]">
+                      <Mini l="Total factura" v={fmtPEN(invQ.data.valuacion.facturaTotal)} />
+                      <Mini l="Inventariable" v={fmtPEN(invQ.data.valuacion.inventariable)} />
+                      <Mini l="Diferencia" v={fmtPEN(invQ.data.valuacion.diferencia)} tone={Math.abs(invQ.data.valuacion.diferencia) > 0.5 ? 'warn' : 'ok'} />
+                    </div>
+                    {invQ.data.items.length === 0 ? (
+                      <div className="text-center py-6 text-[11.5px] text-ink-3">Sin ítems de inventario ligados (servicio, flete, o no inventariable)</div>
+                    ) : (
+                      <table className="w-full text-[11.5px]">
+                        <thead><tr className="border-b border-line text-[9.5px] font-mono uppercase text-ink-4"><th className="text-left py-1">Ítem</th><th className="text-left py-1">Categoría</th><th className="text-right py-1">Cant</th><th className="text-right py-1">V.unit</th><th className="text-right py-1">Total</th></tr></thead>
+                        <tbody>
+                          {invQ.data.items.map((it) => (
+                            <tr key={it.id} className="border-b border-line/50 last:border-0">
+                              <td className="py-1 max-w-[220px] truncate">{it.descripcionItem}</td>
+                              <td className="py-1 text-ink-3">{it.categoria ?? '—'}</td>
+                              <td className="py-1 text-right font-mono tabular-nums">{Number(it.cantidad)}</td>
+                              <td className="py-1 text-right font-mono tabular-nums">{fmtPEN(Number(it.valorUnitario))}</td>
+                              <td className="py-1 text-right font-mono tabular-nums font-semibold">{fmtPEN(Number(it.cantidad) * Number(it.valorUnitario))}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </>
+                )
+              )}
+            </div>
+          </>
+        )}
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+// Detalle de una venta · su cuenta por cobrar, los cobros aplicados, retención y detracción.
+// Espejo del detalle de compra: lo que se necesita para salir a cobrar.
+function VentaDetalleModal({ ventaId, onClose, onCobrar }: {
+  ventaId: string; onClose: () => void;
+  onCobrar?: (d: { ruc: string | null; razon: string | null; saldo: number; documentoId: string; etiqueta: string }) => void;
+}) {
+  const q = useQuery({ queryKey: ['venta-detalle', ventaId], queryFn: () => api.finanzas.getVentaDetalle(ventaId) });
+  const d = q.data;
+  const doc = d?.documento ?? null;
+  const saldo = doc ? Number(doc.saldoPendiente) : 0;
+  const aplicadas = (d?.aplicaciones ?? []).filter((a) => a.estado !== 'anulada');
+  const cobrado = aplicadas.reduce((s, a) => s + Number(a.montoAplicado), 0);
+
+  return createPortal(
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-sm p-4 sm:p-6" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="w-full max-w-xl max-h-[85vh] overflow-y-auto rounded-xl border border-line bg-bg-elev p-5 shadow-xl" onClick={(e) => e.stopPropagation()}>
+        {q.isLoading || !d ? <div className="text-center py-10 text-[12px] text-ink-3">Cargando…</div> : (
+          <>
+            <div className="flex items-start justify-between mb-3">
+              <div>
+                <h3 className="text-[15px] font-semibold">{d.cabecera.terceroRazon ?? 'Cliente no identificado'}</h3>
+                <div className="text-[11.5px] text-ink-3">
+                  {d.cabecera.etiqueta} · {d.cabecera.fecha.slice(0, 10)}
+                  {d.cabecera.comprobante ? <> · {d.cabecera.comprobante}</> : <span className="text-amber-600"> · sin comprobante</span>}
+                  {d.cabecera.terceroRuc && <> · RUC {d.cabecera.terceroRuc}</>}
+                </div>
+              </div>
+              <button onClick={onClose} className="h-7 w-7 rounded inline-flex items-center justify-center text-ink-3 hover:bg-bg-sunken"><X className="h-4 w-4" /></button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 mb-3">
+              <Mini l="Total" v={fmtPEN(d.cabecera.total)} />
+              <Mini l="Cobrado" v={fmtPEN(cobrado)} />
+              <Mini l="Saldo" v={fmtPEN(saldo)} tone={saldo > 0.005 ? 'warn' : 'ok'} />
+            </div>
+
+            {doc && saldo > 0.005 && onCobrar && (
+              <button
+                onClick={() => onCobrar({ ruc: d.cabecera.terceroRuc, razon: d.cabecera.terceroRazon, saldo, documentoId: doc.id, etiqueta: d.cabecera.comprobante ?? d.cabecera.etiqueta })}
+                className="w-full mb-3 h-9 rounded-md bg-primary text-primary-foreground text-[12px] font-medium hover:opacity-90 inline-flex items-center justify-center gap-1.5">
+                <ArrowUpRight className="h-3.5 w-3.5" /> Registrar cobro de {fmtPEN(saldo)}
+              </button>
+            )}
+
+            {!doc ? (
+              <div className="rounded-md border border-dashed border-line py-5 text-center text-[11.5px] text-ink-4">
+                Esta venta no tiene cuenta por cobrar{d.cabecera.comprobante ? ' (se registró ya cobrada)' : ': todavía no se le emitió comprobante'}.
+              </div>
             ) : (
-              <table className="w-full text-[11.5px]">
-                <thead><tr className="border-b border-line text-[9.5px] font-mono uppercase text-ink-4"><th className="text-left py-1">Ítem</th><th className="text-left py-1">Categoría</th><th className="text-right py-1">Cant</th><th className="text-right py-1">V.unit</th><th className="text-right py-1">Total</th></tr></thead>
-                <tbody>
-                  {data.items.map((it) => (
-                    <tr key={it.id} className="border-b border-line/50 last:border-0">
-                      <td className="py-1 max-w-[220px] truncate">{it.descripcionItem}</td>
-                      <td className="py-1 text-ink-3">{it.categoria ?? '—'}</td>
-                      <td className="py-1 text-right font-mono tabular-nums">{Number(it.cantidad)}</td>
-                      <td className="py-1 text-right font-mono tabular-nums">{fmtPEN(Number(it.valorUnitario))}</td>
-                      <td className="py-1 text-right font-mono tabular-nums font-semibold">{fmtPEN(Number(it.cantidad) * Number(it.valorUnitario))}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <div className="rounded-md border border-line p-3 text-[11.5px] space-y-1">
+                <div className="flex justify-between"><span className="text-ink-3">Documento</span><span className="font-mono">{[doc.docSerie, doc.docNumero].filter(Boolean).join('-') || 's/n'}</span></div>
+                <div className="flex justify-between"><span className="text-ink-3">Emisión / vencimiento</span><span className="font-mono">{String(doc.fechaEmision).slice(0, 10)} → {doc.fechaVenc ? String(doc.fechaVenc).slice(0, 10) : '—'}</span></div>
+                <div className="flex justify-between"><span className="text-ink-3">Original</span><span className="font-mono tabular-nums">{fmtPEN(Number(doc.montoOriginal))}</span></div>
+                <div className="flex justify-between font-semibold"><span>Saldo</span><span className={cn('font-mono tabular-nums', saldo > 0.005 ? 'text-amber-700' : 'text-emerald-600')}>{fmtPEN(saldo)}</span></div>
+              </div>
+            )}
+
+            <div className="mt-3">
+              <div className="text-[10px] font-mono uppercase tracking-wider text-ink-4 mb-1">Cobros aplicados · {aplicadas.length}</div>
+              {aplicadas.length === 0 ? <div className="text-[11.5px] text-ink-4">Todavía no se ha cobrado nada de esta venta.</div> : (
+                <table className="w-full text-[11.5px]">
+                  <tbody>
+                    {aplicadas.map((a) => (
+                      <tr key={a.id} className="border-b border-line/50 last:border-0">
+                        <td className="py-1 font-mono text-[10.5px] text-ink-4">{a.fecha ? String(a.fecha).slice(0, 10) : '—'}</td>
+                        <td className="py-1 text-ink-3">{a.origenTipo === 'nota' ? 'Nota de crédito' : 'Cobro'}</td>
+                        <td className="py-1 text-right font-mono tabular-nums font-semibold">{fmtPEN(Number(a.montoAplicado))}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+
+            {(d.cabecera.retencion > 0 || d.cabecera.amortizacion > 0 || d.detraccion) && (
+              <div className="mt-3 rounded-md border border-line p-3 text-[11.5px] space-y-1">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-ink-4">Descuentos del cliente</div>
+                {d.cabecera.retencion > 0 && <div className="flex justify-between"><span className="text-ink-3">Retención de garantía</span><span className="font-mono tabular-nums">{fmtPEN(d.cabecera.retencion)}</span></div>}
+                {d.cabecera.amortizacion > 0 && <div className="flex justify-between"><span className="text-ink-3">Amortización de adelanto</span><span className="font-mono tabular-nums">{fmtPEN(d.cabecera.amortizacion)}</span></div>}
+                {d.detraccion && (
+                  <div className="flex justify-between">
+                    <span className="text-ink-3">Detracción {d.detraccion.codigo ?? ''}</span>
+                    <span className="font-mono tabular-nums">{fmtPEN(Number(d.detraccion.monto))} · {d.detraccion.constanciaNumero ?? <span className="text-amber-600">sin constancia</span>}</span>
+                  </div>
+                )}
+              </div>
             )}
           </>
         )}
       </div>
     </div>,
     document.body,
+  );
+}
+
+function Mini({ l, v, tone }: { l: string; v: string; tone?: 'ok' | 'warn' }) {
+  return (
+    <div className="rounded-md border border-line p-2">
+      <div className="text-ink-4 text-[9.5px] uppercase font-mono tracking-wider">{l}</div>
+      <div className={cn('font-mono font-semibold tabular-nums text-[12.5px]', tone === 'warn' ? 'text-amber-700' : tone === 'ok' ? 'text-emerald-600' : '')}>{v}</div>
+    </div>
   );
 }
 
@@ -2296,6 +2856,7 @@ const REPS: { id: string; label: string; filtros: ('anio' | 'mes')[] }[] = [
 ];
 
 function ReportesView({ r }: { r?: FinanzasResumen }) {
+  const [periodoTablero] = useState(() => new Date().toISOString().slice(0, 7));
   const [tipo, setTipo] = useState('cuentas-cobrar');
   const [anio, setAnio] = useState('');
   const [mes, setMes] = useState('');
@@ -2308,6 +2869,9 @@ function ReportesView({ r }: { r?: FinanzasResumen }) {
 
   return (
     <div className="space-y-4">
+      {/* Tablero: los 4 cortes que deciden trabajo del mes, cada uno con su lista detrás */}
+      <TableroContable periodo={periodoTablero} />
+
       {/* F3.3 · el reporte "libre" de Kelly: cualquier cuenta → auxiliar por tercero */}
       <AnalisisCuenta />
 
@@ -2516,27 +3080,123 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
 
 // H3.5 · Conciliación bancaria · importar extracto + match ERP ↔ banco
 // F6 · etiquetas en lenguaje de Kelly (la clase técnica viene del backend)
-const CLASE_CONCIL: Record<string, string> = {
-  cheques_pendientes: 'Pago registrado · no salió del banco', depositos_en_transito: 'Ingreso registrado · no abonado aún', transferencias_pendientes: 'Transferencia en tránsito',
-  itf: 'ITF', comisiones: 'Comisión bancaria', intereses: 'Interés', debitos_automaticos: 'Cargo del banco', creditos_no_registrados: 'Abono por registrar',
-};
+// Una línea del banco que no cruza no se "ignora": se explica. Tipo + motivo obligatorios, y
+// sigue contando como partida del acta hasta que alguien la resuelva.
+// El botón antes hacía window.print() y salía una hoja en blanco (la app vive dentro de
+// contenedores con overflow). El acta se baja como CSV: cabecera + las dos listas de partidas,
+// que es con lo que Kelly cruza contra el estudio.
+const BOM = String.fromCharCode(0xfeff); // Excel necesita el BOM para leer UTF-8
+const SALTO = String.fromCharCode(10);
+function exportarActa(r: ConciliacionResumen) {
+  const q = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const money = (n: number) => n.toFixed(2);
+  const filas: string[][] = [
+    ['ACTA DE CONCILIACION BANCARIA'],
+    ['Cuenta', r.cuenta.descripcion ?? r.cuenta.codigo],
+    ['Banco', r.cuenta.banco ?? ''],
+    ['Periodo', r.periodo],
+    ['Fecha de corte', r.corte],
+    [],
+    ['Saldo segun el banco', money(r.acta.saldoBanco)],
+    ['(-) En el libro, aun no en el banco', money(r.acta.menosLibroNoBanco)],
+    ['(+) En el banco, aun no en el libro', money(r.acta.masBancoNoLibro)],
+    ['= Saldo segun el libro', money(r.acta.saldoLibro)],
+    ['Sin explicar', money(r.acta.desfaseApertura)],
+    ['Estado', r.acta.cuadra ? 'CUADRADO' : 'NO CUADRA'],
+    ...(r.acta.diagnostico ? [['Observacion', r.acta.diagnostico]] : []),
+    ['Saldo de apertura cargado', money(r.acta.apertura)],
+    ['Conciliado', `${r.calidad.pctConciliado}% (${r.calidad.conciliados}/${r.calidad.total})`],
+    [],
+    ['PARTIDAS · en el banco, aun no en el libro'],
+    ['Fecha', 'Tipo', 'Clasificada', 'Glosa', 'N° operacion', 'Monto', 'Dias', 'Motivo'],
+    ...r.partidas.bancoNoLibro.map((p) => [
+      p.fecha, CLASE_CONCIL[p.tipo] ?? p.tipo, p.tipificada ? 'si' : 'supuesto',
+      p.desc ?? '', p.ref ?? '', money(p.monto), String(p.aging), p.motivo ?? '',
+    ]),
+    [],
+    ['PARTIDAS · en el libro, aun no en el banco'],
+    ['Fecha', 'Tipo', '', 'Glosa', 'N° operacion', 'Monto', 'Dias', ''],
+    ...r.partidas.libroNoBanco.map((p) => [
+      p.fecha, CLASE_CONCIL[p.tipo] ?? p.tipo, '', p.desc ?? '', p.ref ?? '', money(p.monto), String(p.aging), '',
+    ]),
+  ];
+  const csv = BOM + filas.map((f) => f.map(q).join(';')).join(SALTO);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+  a.download = `conciliacion_${(r.cuenta.codigo || 'cuenta').replace(/[^\w-]/g, '')}_${r.periodo}.csv`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+function ClasificarPartidaModal({ linea, pendiente, onClose, onGuardar }: {
+  linea: ExtractoLineaUI; pendiente: boolean; onClose: () => void; onGuardar: (tipo: string, motivo: string) => void;
+}) {
+  const esCargo = Number(linea.monto) < 0;
+  const sugerido = esCargo
+    ? (linea.caso === 'itf' || linea.caso === 'cargo_banco' ? 'cargo_banco_no_registrado' : 'cheque_no_cobrado')
+    : 'abono_no_registrado';
+  const [tipo, setTipo] = useState<string>(linea.partidaTipo ?? sugerido);
+  const [motivo, setMotivo] = useState(linea.motivo ?? '');
+  return createPortal(
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="w-full max-w-md rounded-xl border border-line bg-bg-elev p-5 shadow-xl" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-start justify-between mb-1">
+          <h3 className="text-[15px] font-semibold">Esta línea no cruza</h3>
+          <button onClick={onClose} className="h-7 w-7 rounded inline-flex items-center justify-center text-ink-3 hover:bg-bg-sunken"><X className="h-4 w-4" /></button>
+        </div>
+        <p className="text-[11.5px] text-ink-3 mb-3">
+          {linea.fecha} · {linea.descripcion || 's/d'} · <span className={cn('font-mono', esCargo ? 'text-rose-600' : 'text-emerald-600')}>{fmtPEN(Number(linea.monto))}</span>
+        </p>
+        <div className="space-y-2.5">
+          <label className="block">
+            <span className="text-[10.5px] font-mono uppercase tracking-wider text-ink-4">Qué es</span>
+            <select value={tipo} onChange={(e) => setTipo(e.target.value)} className="mt-1 h-8 px-2 rounded-md border border-line bg-bg-elev text-[12px] w-full">
+              {PARTIDA_TIPOS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </select>
+          </label>
+          <label className="block">
+            <span className="text-[10.5px] font-mono uppercase tracking-wider text-ink-4">Por qué *</span>
+            <textarea value={motivo} onChange={(e) => setMotivo(e.target.value)} rows={3}
+              placeholder="Ej.: cheque 0012345 girado el 28, el proveedor aún no lo cobra"
+              className="mt-1 px-2 py-1.5 rounded-md border border-line bg-bg-elev text-[12px] w-full resize-none" />
+          </label>
+          <p className="text-[10px] text-ink-4">
+            No desaparece: queda en el acta con su antigüedad hasta que se resuelva. Una partida
+            explicada no impide cerrar el mes; una línea sin decidir sí.
+          </p>
+          <div className="flex justify-end gap-2 pt-1">
+            <button onClick={onClose} className="h-8 px-3 rounded-md border border-line text-[12px] hover:bg-bg-sunken">Cancelar</button>
+            <button disabled={!motivo.trim() || pendiente} onClick={() => onGuardar(tipo, motivo.trim())}
+              className="h-8 px-3 rounded-md bg-primary text-primary-foreground text-[12px] font-medium disabled:opacity-50">Guardar partida</button>
+          </div>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+const CLASE_CONCIL: Record<string, string> = Object.fromEntries(PARTIDA_TIPOS.map(([v, l]) => [v, l]));
 const agingCls = (d: number) => (d <= 7 ? 'text-emerald-600' : d <= 30 ? 'text-amber-600' : 'text-rose-600');
 
-function ResumenConciliacionPanel({ cuentaHint, periodoHint }: { cuentaHint?: string | null; periodoHint?: string | null }) {
+// El acta y la bandeja comparten cuenta y mes: una sola pantalla, un solo contexto.
+function ResumenConciliacionPanel({ cuenta, periodo, onCuenta, onPeriodo }: {
+  cuenta: string; periodo: string; onCuenta: (v: string) => void; onPeriodo: (v: string) => void;
+}) {
   const cuentasQ = useQuery({ queryKey: ['cuentas'], queryFn: () => api.finanzas.listCuentas() });
   const cuentas = cuentasQ.data?.cuentas ?? [];
-  const [cuenta, setCuenta] = useState('');
-  const [periodo, setPeriodo] = useState('');
-  // F6 · el cuadre sigue al extracto en trabajo (cuenta y mes de sus líneas) · el usuario puede cambiarlos
-  useEffect(() => { if (cuentaHint) setCuenta(cuentaHint); }, [cuentaHint]);
-  useEffect(() => { if (periodoHint) setPeriodo(periodoHint); }, [periodoHint]);
-  useEffect(() => { if (!cuenta && !cuentaHint && cuentas.length) setCuenta((cuentas.find((c) => c.tipo !== 'caja') ?? cuentas[0]!).id); }, [cuentas, cuenta, cuentaHint]);
+  const setCuenta = onCuenta;
+  const setPeriodo = onPeriodo;
   const q = useQuery({ queryKey: ['concil-resumen', cuenta, periodo], queryFn: () => api.conciliacion.resumen(cuenta, periodo), enabled: !!cuenta && /^\d{4}-\d{2}$/.test(periodo) });
   const r: ConciliacionResumen | undefined = q.data;
   const fila = (p: PartidaConcil) => (
     <tr key={p.id} className="border-t border-line text-[11px]">
       <td className="px-2 py-1 font-mono text-ink-4">{p.fecha.slice(5)}</td>
-      <td className="px-2 py-1 truncate max-w-[210px]"><span className="text-ink-2">{CLASE_CONCIL[p.clase] ?? p.clase}</span> · {p.desc}</td>
+      <td className="px-2 py-1 truncate max-w-[210px]">
+        <span className={cn('text-ink-2', p.tipificada === false && 'text-amber-600')}>{CLASE_CONCIL[p.tipo] ?? p.tipo}</span>
+        {p.tipificada === false && <span className="text-[9px] text-amber-600"> (supuesto)</span>} · {p.desc}
+        {p.motivo && <div className="text-[9.5px] text-ink-4 truncate">{p.motivo}</div>}
+      </td>
       <td className="px-2 py-1 text-right font-mono tabular-nums">{fmtPEN(p.monto)}</td>
       <td className={cn('px-2 py-1 text-right font-mono', agingCls(p.aging))}>{p.aging}d</td>
     </tr>
@@ -2550,7 +3210,9 @@ function ResumenConciliacionPanel({ cuentaHint, periodoHint }: { cuentaHint?: st
             {cuentas.map((c) => <option key={c.id} value={c.id}>{c.descripcion ?? c.codigo}</option>)}
           </select>
           <input type="month" value={periodo} onChange={(e) => setPeriodo(e.target.value)} className="h-8 px-2 rounded-md border border-line bg-bg-elev text-[12px]" />
-          <button onClick={() => window.print()} className="h-8 px-2.5 rounded-md border border-line text-[11.5px] text-ink-2 inline-flex items-center gap-1 hover:bg-bg-sunken"><Download className="h-3.5 w-3.5" /> Exportar</button>
+          <button onClick={() => r && exportarActa(r)} disabled={!r}
+            title="Descarga el acta y sus partidas en CSV (se abre en Excel)"
+            className="h-8 px-2.5 rounded-md border border-line text-[11.5px] text-ink-2 inline-flex items-center gap-1 hover:bg-bg-sunken disabled:opacity-40"><Download className="h-3.5 w-3.5" /> Exportar</button>
         </div>
       </div>
       {!r ? (
@@ -2578,11 +3240,27 @@ function ResumenConciliacionPanel({ cuentaHint, periodoHint }: { cuentaHint?: st
               {r.saldoExtracto.estimado && <>Saldo <b>estimado</b> solo con la suma de movimientos (el extracto no trae saldos). </>}
             </div>
           )}
+          {/* El acta: la aritmética que firma el contador. Las partidas se derivan, así que esto
+              solo puede no cerrar por desfase de apertura o por extractos que faltan. */}
           <div className="rounded-md bg-bg-sunken/40 p-3 text-[11px] font-mono space-y-0.5">
-            <div className="flex justify-between"><span>Saldo banco (extracto)</span><span className="tabular-nums">{fmtPEN(r.kpis.saldoBanco)}</span></div>
-            <div className="flex justify-between text-ink-3"><span>− Saldo libro (cuenta {r.cuenta.cuentaContable})</span><span className="tabular-nums">{fmtPEN(r.kpis.saldoLibro)}</span></div>
-            <div className="flex justify-between border-t border-line pt-0.5 font-bold"><span>= Diferencia a explicar con partidas</span><span className={cn('tabular-nums', r.kpis.estado === 'cuadrado' ? 'text-emerald-600' : 'text-rose-600')}>{fmtPEN(r.kpis.diferencia)}</span></div>
+            <div className="flex justify-between"><span>Saldo según el banco al {r.corte}</span><span className="tabular-nums">{fmtPEN(r.acta.saldoBanco)}</span></div>
+            <div className="flex justify-between text-ink-3"><span>− En el libro, aún no en el banco</span><span className="tabular-nums">{fmtPEN(r.acta.menosLibroNoBanco)}</span></div>
+            <div className="flex justify-between text-ink-3"><span>+ En el banco, aún no en el libro</span><span className="tabular-nums">{fmtPEN(r.acta.masBancoNoLibro)}</span></div>
+            <div className="flex justify-between border-t border-line pt-0.5 font-bold"><span>= Saldo según el libro</span><span className="tabular-nums">{fmtPEN(r.acta.saldoLibro)}</span></div>
+            {!r.acta.cuadra && (
+              <div className="flex justify-between border-t border-line pt-0.5 text-rose-600 font-bold"><span>Sin explicar</span><span className="tabular-nums">{fmtPEN(r.acta.desfaseApertura)}</span></div>
+            )}
           </div>
+          {r.acta.cuadra ? (
+            <div className="rounded-md border border-emerald-300/60 bg-emerald-50 dark:bg-emerald-950/20 p-2 text-[11px] text-emerald-800 dark:text-emerald-300">
+              ✓ Las partidas explican toda la diferencia.{r.acta.sinTipificar > 0 && <> Faltan clasificar <b>{r.acta.sinTipificar}</b> (van con un tipo supuesto).</>}
+            </div>
+          ) : (
+            <div className="rounded-md border border-rose-300/60 bg-rose-50 dark:bg-rose-950/20 p-2 text-[11px] text-rose-800 dark:text-rose-300">
+              <b>No cuadra por {fmtPEN(r.acta.desfaseApertura)}.</b> {r.acta.diagnostico}
+              {!r.acta.aperturaCargada && <> La cuenta no tiene saldo de apertura cargado.</>}
+            </div>
+          )}
           <div className="grid gap-3 lg:grid-cols-2">
             <div className="rounded-md border border-line overflow-hidden">
               <div className="bg-bg-sunken px-2 py-1.5 text-[10px] font-mono uppercase text-ink-4" title="Movimientos registrados en el ERP que el banco aún no muestra este mes: pagos que no salieron, ingresos no abonados, o registros por revisar">En el libro · aún no en el banco · {r.partidas.libroNoBanco.length}</div>
@@ -2601,27 +3279,42 @@ function ResumenConciliacionPanel({ cuentaHint, periodoHint }: { cuentaHint?: st
 
 function ConciliacionView({ proyectos, defaultProyecto }: { proyectos: { id: string; codigo: string; nombre: string }[]; defaultProyecto: string }) {
   const qc = useQueryClient();
-  const [sel, setSel] = useState<string | null>(null);
   const [cuentaId, setCuentaId] = useState('');
+  const [periodo, setPeriodo] = useState(() => new Date().toISOString().slice(0, 7));
+  const [busca, setBusca] = useState('');
   const [file, setFile] = useState<File | null>(null);
   const [err, setErr] = useState('');
+  const rango = useMemo(() => {
+    const [y, m] = periodo.split('-').map(Number) as [number, number];
+    return { desde: `${periodo}-01`, hasta: `${periodo}-${String(new Date(y, m, 0).getDate()).padStart(2, '0')}` };
+  }, [periodo]);
   // F6 · flujos: registrar desde extracto (abre el formulario nuevo prellenado) + lote de cargos del banco
   const [registrarLinea, setRegistrarLinea] = useState<ExtractoLineaUI | null>(null);
   const [loteOpen, setLoteOpen] = useState(false);
   const cuentasQ = useQuery({ queryKey: ['cuentas'], queryFn: () => api.finanzas.listCuentas() });
   const extQ = useQuery({ queryKey: ['concil-ext'], queryFn: () => api.conciliacion.listExtractos() });
-  const linQ = useQuery({ queryKey: ['concil-lin', sel], queryFn: () => api.conciliacion.getLineas(sel!), enabled: !!sel });
+  const linQ = useQuery({
+    queryKey: ['concil-lin', cuentaId, rango.desde, rango.hasta],
+    queryFn: () => api.conciliacion.getLineasCuenta(cuentaId, rango.desde, rango.hasta),
+    enabled: !!cuentaId,
+  });
   const inval = () => { qc.invalidateQueries({ queryKey: ['concil-ext'] }); qc.invalidateQueries({ queryKey: ['concil-lin'] }); };
   const importar = useMutation({
     mutationFn: () => api.conciliacion.importar(file!, { cuentaId: cuentaId || undefined }),
-    onSuccess: (r) => { setErr(''); setFile(null); inval(); setSel(r.extracto.id); },
+    onSuccess: (r) => { setErr(''); setFile(null); inval(); if (r.extracto?.cuentaId) setCuentaId(r.extracto.cuentaId); },
     onError: (e: Error) => setErr(e.message),
   });
   const conciliar = useMutation({ mutationFn: (v: { id: string; mid: string }) => api.conciliacion.conciliar(v.id, v.mid), onSuccess: inval, onError: (e: Error) => setErr(e.message) });
-  const setEstado = useMutation({ mutationFn: (v: { id: string; estado: string }) => api.conciliacion.setEstado(v.id, v.estado), onSuccess: inval });
+  const setEstado = useMutation({
+    mutationFn: (v: { id: string; estado: 'pendiente' | 'diferencia'; motivo?: string; partidaTipo?: string }) =>
+      api.conciliacion.setEstado(v.id, v.estado, { motivo: v.motivo, partidaTipo: v.partidaTipo as never }),
+    onSuccess: () => { inval(); setClasificar(null); },
+  });
+  // Clasificar como partida conciliatoria (reemplaza a "Diferencia"/"Ignorar": exige tipo + motivo)
+  const [clasificar, setClasificar] = useState<ExtractoLineaUI | null>(null);
   // F6 · confirmar sugerencias del matcher en lote (las de confianza baja quedan para revisión manual)
   const confirmarSug = useMutation({
-    mutationFn: () => api.conciliacion.confirmarSugeridas(sel!),
+    mutationFn: () => api.conciliacion.confirmarSugeridasRango(cuentaId, rango.desde, rango.hasta),
     onSuccess: (r) => { setErr(''); inval(); if (r.bajaExcluidas > 0) setErr(`${r.conciliadas} conciliadas · ${r.bajaExcluidas} de confianza baja quedan para revisión manual`); },
     onError: (e: Error) => setErr(e.message),
   });
@@ -2629,8 +3322,7 @@ function ConciliacionView({ proyectos, defaultProyecto }: { proyectos: { id: str
   const cuentas = cuentasQ.data?.cuentas ?? [];
   const lineas = linQ.data?.lineas ?? [];
   const extractos = extQ.data?.extractos ?? [];
-  const extSel = extractos.find((e) => e.id === sel); // cuenta bancaria del extracto (prefill)
-  useEffect(() => { if (!sel && extractos.length) setSel(extractos[0]!.id); }, [sel, extractos]);
+  useEffect(() => { if (!cuentaId && cuentas.length) setCuentaId((cuentas.find((c) => c.tipo !== 'caja') ?? cuentas[0]!).id); }, [cuentaId, cuentas]);
 
   // F6 · categorías de trabajo de una línea (gobiernan filtros, conteos y acciones)
   const catDe = (l: ExtractoLineaUI): 'sugerida' | 'cargo' | 'sinpareja' | 'conciliada' | 'otras' => {
@@ -2641,9 +3333,12 @@ function ConciliacionView({ proyectos, defaultProyecto }: { proyectos: { id: str
     return 'sinpareja';
   };
   const conteo = { sugerida: 0, cargo: 0, sinpareja: 0, conciliada: 0, otras: 0 };
-  for (const l of lineas) conteo[catDe(l)]++;
+  const plata = { sugerida: 0, cargo: 0, sinpareja: 0, conciliada: 0, otras: 0 };
+  for (const l of lineas) { const c = catDe(l); conteo[c]++; plata[c] += Math.abs(Number(l.monto)); }
   const sugConfirmables = lineas.filter((l) => catDe(l) === 'sugerida' && l.confianza !== 'baja').length;
+  const q = busca.trim().toLowerCase();
   const visibles = lineas.filter((l) => {
+    if (q && ![l.descripcion, l.referencia, l.movimiento?.descripcion, Number(l.monto).toFixed(2)].some((x) => String(x ?? '').toLowerCase().includes(q))) return false;
     const c = catDe(l);
     if (filtro === 'todas') return true;
     if (filtro === 'pendientes') return c === 'sugerida' || c === 'cargo' || c === 'sinpareja';
@@ -2655,35 +3350,25 @@ function ConciliacionView({ proyectos, defaultProyecto }: { proyectos: { id: str
 
   return (
     <div className="space-y-4">
-      <ResumenConciliacionPanel cuentaHint={extSel?.cuentaId} periodoHint={lineas[0]?.fecha.slice(0, 7)} />
+      <ResumenConciliacionPanel cuenta={cuentaId} periodo={periodo} onCuenta={setCuentaId} onPeriodo={setPeriodo} />
 
-      {/* Extracto en trabajo + importar · una fila de contexto (el detalle vive en la bandeja) */}
+      {/* Carga diaria: se trabaja por CUENTA + MES, no por archivo. El archivo solo deja huella. */}
       <div className="rounded-lg border border-line bg-bg-elev px-3.5 py-3 flex flex-wrap items-center gap-2.5">
-        <span className="font-mono text-[10px] uppercase tracking-wider text-ink-4">Extracto</span>
-        <select value={sel ?? ''} onChange={(e) => setSel(e.target.value || null)} className="h-8 px-2.5 rounded-md border border-line bg-bg-elev text-[12px] min-w-[240px] max-w-[340px] truncate">
-          {extractos.length === 0 && <option value="">— sin extractos importados —</option>}
-          {extractos.map((e) => <option key={e.id} value={e.id}>{e.nombreArchivo ?? 'extracto'} · {e.totalFilas} mov. · {new Date(e.importadoEn).toLocaleDateString('es-PE')}</option>)}
-        </select>
+        <span className="text-[11.5px] text-ink-3">
+          Bandeja de <b>{cuentas.find((c) => c.id === cuentaId)?.descripcion ?? '—'}</b> · {periodo} ·{' '}
+          {extractos.filter((e) => e.cuentaId === cuentaId).length} carga(s) en esta cuenta
+        </span>
         <div className="flex-1" />
-        {/* F6 · importar OTRO extracto: la cuenta es del ARCHIVO nuevo y es obligatoria — sin ella
-            el matcher compararía contra todas las cuentas y el cuadre no sabría dónde mirar */}
-        <span className="font-mono text-[10px] uppercase tracking-wider text-ink-4">Importar nuevo</span>
+        <span className="font-mono text-[10px] uppercase tracking-wider text-ink-4">Cargar extracto</span>
         <input type="file" accept=".csv,.xlsx,.xls,.pdf" onChange={(e) => setFile(e.target.files?.[0] ?? null)} className="text-[11px] max-w-[190px]" />
-        {file && (
-          <select value={cuentaId} onChange={(e) => setCuentaId(e.target.value)} className={cn('h-8 px-2 rounded-md border bg-bg-elev text-[11.5px] max-w-[190px] truncate', cuentaId ? 'border-line' : 'border-amber-400')}>
-            <option value="">¿de qué cuenta es? *</option>
-            {cuentas.map((c) => <option key={c.id} value={c.id}>{c.descripcion ?? c.codigo}</option>)}
-          </select>
-        )}
         <button disabled={!file || !cuentaId || importar.isPending} onClick={() => importar.mutate()}
-          title={!cuentaId && file ? 'Elige la cuenta bancaria del archivo' : undefined}
-          className="h-8 px-3 rounded-md bg-primary text-primary-foreground text-[12px] font-medium hover:opacity-90 disabled:opacity-50">{importar.isPending ? 'Leyendo…' : 'Importar'}</button>
-        <div className="w-full text-[10.5px] text-ink-4">PDF del estado de cuenta BCP (lectura automática, ~2 min) o CSV / XLSX de cualquier banco · los re-imports del mismo mes se detectan solos</div>
+          className="h-8 px-3 rounded-md bg-primary text-primary-foreground text-[12px] font-medium hover:opacity-90 disabled:opacity-50">{importar.isPending ? 'Leyendo…' : 'Cargar'}</button>
+        <div className="w-full text-[10.5px] text-ink-4">Va a la cuenta elegida arriba · PDF del BCP (lectura automática) o CSV/XLSX de cualquier banco · lo repetido de una carga anterior se detecta solo</div>
         {err && <div className="w-full text-[11px] text-amber-700">{err}</div>}
       </div>
 
       {/* F6 · Bandeja de trabajo: una lista, filtrada por lo que falta decidir, con acciones en lote */}
-      {sel && (
+      {cuentaId && (
         <div className="rounded-lg border border-line bg-bg-elev overflow-hidden">
           <div className="flex flex-wrap items-center gap-2 border-b border-line px-3.5 py-2.5">
             <SegTabs value={filtro} onChange={setFiltro} opts={[
@@ -2694,6 +3379,14 @@ function ConciliacionView({ proyectos, defaultProyecto }: { proyectos: { id: str
               { v: 'conciliadas', l: 'Resueltas', n: conteo.conciliada + conteo.otras },
               { v: 'todas', l: 'Todas' },
             ] as const} />
+            <span className="text-[10.5px] text-ink-4 font-mono tabular-nums" title="Plata pendiente de decidir en esta cuenta y mes">
+              {fmtPEN(plata.sugerida + plata.cargo + plata.sinpareja)} por decidir
+            </span>
+            <div className="relative">
+              <Search className="h-3.5 w-3.5 text-ink-4 absolute left-2 top-1/2 -translate-y-1/2" />
+              <input value={busca} onChange={(e) => setBusca(e.target.value)} placeholder="Buscar glosa, N° op, monto…"
+                className="h-7 pl-7 pr-2 rounded-md border border-line bg-bg-elev text-[11.5px] w-52" />
+            </div>
             <div className="flex-1" />
             {sugConfirmables > 0 && (
               <button disabled={confirmarSug.isPending} onClick={() => confirmarSug.mutate()}
@@ -2736,10 +3429,13 @@ function ConciliacionView({ proyectos, defaultProyecto }: { proyectos: { id: str
                         </span>
                       ) : c === 'cargo' ? (
                         <span className="text-ink-4">ITF / comisión del banco → lote (cuenta {l.cuentaSugerida})</span>
-                      ) : l.estado === 'ignorado' ? (
-                        <span className="text-ink-4">ignorada</span>
+                      ) : l.estado === 'duplicado' || l.estado === 'ignorado' ? (
+                        <span className="text-ink-4">repetida en otra carga · no cuenta</span>
                       ) : l.estado === 'diferencia' ? (
-                        <span className="text-rose-600">marcada como diferencia</span>
+                        <span className="text-amber-700">
+                          partida · {PARTIDA_TIPOS.find(([v]) => v === l.partidaTipo)?.[1] ?? l.partidaTipo ?? 'sin tipo'}
+                          {l.motivo && <span className="block text-[9.5px] text-ink-4">{l.motivo}</span>}
+                        </span>
                       ) : (
                         <span className="text-ink-4">sin movimiento en el ERP</span>
                       )}
@@ -2747,7 +3443,7 @@ function ConciliacionView({ proyectos, defaultProyecto }: { proyectos: { id: str
                     <td className="px-3 py-1.5">
                       {c === 'conciliada' ? (
                         <button onClick={() => setEstado.mutate({ id: l.id, estado: 'pendiente' })} className="text-[10.5px] text-ink-4 hover:text-foreground">deshacer</button>
-                      ) : l.estado === 'ignorado' || l.estado === 'diferencia' ? (
+                      ) : l.estado === 'duplicado' || l.estado === 'ignorado' || l.estado === 'diferencia' ? (
                         <button onClick={() => setEstado.mutate({ id: l.id, estado: 'pendiente' })} className="text-[10.5px] text-ink-4 hover:text-foreground">reactivar</button>
                       ) : (
                         <div className="flex gap-1.5">
@@ -2759,9 +3455,9 @@ function ConciliacionView({ proyectos, defaultProyecto }: { proyectos: { id: str
                             <button onClick={() => setRegistrarLinea(l)} title="Abre el formulario prellenado con esta línea; al guardar queda conciliada" className="h-6 px-2 rounded-md border border-primary/60 text-primary text-[10.5px] font-semibold hover:bg-primary/5">Registrar</button>
                           )}
                           {c !== 'sugerida' && (
-                            <button onClick={() => setEstado.mutate({ id: l.id, estado: 'diferencia' })} className="h-6 px-2 rounded-md border border-line text-[10.5px] text-ink-3 hover:text-rose-600">Diferencia</button>
+                            <button onClick={() => setClasificar(l)} title="No cruza con ningún movimiento: dile por qué y queda como partida conciliatoria del acta"
+                              className="h-6 px-2 rounded-md border border-line text-[10.5px] text-ink-3 hover:text-rose-600">No cruza…</button>
                           )}
-                          <button onClick={() => setEstado.mutate({ id: l.id, estado: 'ignorado' })} className="h-6 px-2 rounded-md border border-line text-[10.5px] text-ink-4 hover:bg-bg-sunken">Ignorar</button>
                         </div>
                       )}
                     </td>
@@ -2783,6 +3479,15 @@ function ConciliacionView({ proyectos, defaultProyecto }: { proyectos: { id: str
         </div>
       )}
 
+      {clasificar && (
+        <ClasificarPartidaModal
+          linea={clasificar}
+          pendiente={setEstado.isPending}
+          onClose={() => setClasificar(null)}
+          onGuardar={(partidaTipo, motivo) => setEstado.mutate({ id: clasificar.id, estado: 'diferencia', partidaTipo, motivo })}
+        />
+      )}
+
       {/* F6 · Registrar desde extracto: formulario nuevo prellenado; al guardar la línea queda conciliada */}
       {registrarLinea && (
         <MovModalV2
@@ -2793,14 +3498,14 @@ function ConciliacionView({ proyectos, defaultProyecto }: { proyectos: { id: str
             fecha: registrarLinea.fecha,
             monto: Number(registrarLinea.monto),
             numOperacion: registrarLinea.referencia,
-            cuentaId: extSel?.cuentaId ?? null,
+            cuentaId: cuentaId || null,
             descripcion: registrarLinea.descripcion,
           }}
           onRegistrado={(movId) => { if (movId) conciliar.mutate({ id: registrarLinea.id, mid: movId }); }}
           onClose={() => { setRegistrarLinea(null); inval(); }}
         />
       )}
-      {loteOpen && sel && (
+      {loteOpen && cuentaId && (
         <CargosBancoModal
           lineas={lineas.filter((l) => l.estado === 'pendiente' && !l.movimientoId && (l.caso === 'itf' || l.caso === 'cargo_banco'))}
           onClose={() => { setLoteOpen(false); inval(); qc.invalidateQueries({ queryKey: ['mov-global'] }); }}

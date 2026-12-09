@@ -46,7 +46,8 @@ export const reqUrgenciaEnum = pgEnum('req_urgencia', ['baja', 'media', 'alta', 
 export const reqEstadoEnum = pgEnum('req_estado', ['borrador', 'pendiente_aprobacion', 'aprobado', 'cotizando', 'oc_emitida', 'rechazado']);
 export const ocEstadoEnum = pgEnum('oc_estado', ['borrador', 'pendiente_aprobacion', 'aprobada', 'emitida', 'en_transito', 'entregada', 'anulada', 'rechazada']);
 export const ocConceptoEnum = pgEnum('oc_concepto', ['BIEN', 'SERVICIO']);
-export const ocEstadoPagoEnum = pgEnum('oc_estado_pago', ['pendiente', 'pagada']);
+// parcial = algo pagado pero no todo. El valor lo DERIVA lib/pagoOc.ts desde los movimientos.
+export const ocEstadoPagoEnum = pgEnum('oc_estado_pago', ['pendiente', 'parcial', 'pagada']);
 export const ocMonedaEnum = pgEnum('oc_moneda', ['PEN', 'USD']);
 
 // RBAC dinámico · módulos del ERP (matriz de permisos rol→módulo).
@@ -983,7 +984,22 @@ export type Movimiento = typeof movimientos.$inferSelect;
 export type NewMovimiento = typeof movimientos.$inferInsert;
 
 // ─── H3 · Conciliación bancaria (ERP ↔ extracto banco) ───────
-export const conciliacionEstadoEnum = pgEnum('conciliacion_estado', ['pendiente', 'conciliado', 'diferencia', 'ignorado']);
+// pendiente = sin decidir · conciliado = cruzada con un movimiento · diferencia = partida
+// conciliatoria tipada (sigue explicando la diferencia hasta que se limpia) · duplicado = la puso
+// el sistema al re-importar el mismo extracto (no es plata) · ignorado = legacy, ya no se escribe.
+export const conciliacionEstadoEnum = pgEnum('conciliacion_estado', ['pendiente', 'conciliado', 'diferencia', 'ignorado', 'duplicado']);
+// Tipos de partida conciliatoria (los clásicos de una conciliación bancaria).
+export const PARTIDA_TIPOS = [
+  'deposito_transito',          // libro sí, banco todavía no
+  'cheque_no_cobrado',          // girado y no cobrado
+  'cargo_banco_no_registrado',  // ITF, comisión, portes
+  'abono_no_registrado',        // el banco abonó algo que no registramos
+  'error_banco',                // el banco se equivocó · va a reclamo
+  'error_erp',                  // registro mal hecho de nuestro lado
+  'no_corresponde',             // no es de esta cuenta/empresa · exige motivo
+  'otro',
+] as const;
+export type PartidaTipo = (typeof PARTIDA_TIPOS)[number];
 export const extractosBancarios = pgTable('extractos_bancarios', {
   id: uuid('id').primaryKey().defaultRandom(),
   cuentaId: uuid('cuenta_id').references(() => cuentasBancarias.id, { onDelete: 'set null' }),
@@ -1018,6 +1034,8 @@ export const extractoLineas = pgTable(
     confianza: varchar('confianza', { length: 10 }), // alta · media · baja
     matchedPor: uuid('matched_por').references(() => users.id, { onDelete: 'set null' }),
     matchedEn: timestamp('matched_en'),
+    partidaTipo: varchar('partida_tipo', { length: 28 }), // PARTIDA_TIPOS · sólo si estado='diferencia'
+    motivo: text('motivo'),                               // por qué · obligatorio al tipificar
   },
   (t) => ({
     extractoIdx: index('extlin_extracto_idx').on(t.extractoId),

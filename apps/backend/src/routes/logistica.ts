@@ -8,6 +8,8 @@ import { requireAuth } from '../middleware/auth.js';
 import { periodoCerradoDeFecha } from '../lib/periodos.js';
 import { audit } from '../lib/audit.js';
 import { resolverClase } from '../lib/clasificacion.js';
+import { pagoDeOc, pagosDeOcs, sincronizarPagoOc } from '../lib/pagoOc.js';
+import { crearDocumentoDesdeGasto, aplicarPagoAOrigen } from '../lib/documentosPendientes.js';
 
 const ocUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024 } });
 
@@ -399,8 +401,11 @@ router.get('/ordenes-compra', async (req, res) => {
   for (const l of lineas1) {
     if (l.numero === 1 || !itemMap.has(l.ocId)) itemMap.set(l.ocId, l.desc);
   }
+  // pago derivado de los movimientos (una lectura para toda la página)
+  const pagos = await pagosDeOcs(db, list);
   const enriched = list.map((oc) => ({
     ...oc,
+    pago: pagos.get(oc.id) ?? null,
     itemPrincipal: itemMap.get(oc.id) ?? null,
     proveedor: provMap.get(oc.proveedorId)
       ? {
@@ -442,7 +447,8 @@ router.get('/ordenes-compra/:id', async (req, res) => {
   const partida = pid
     ? (await db.select({ id: schema.partidas.id, codigo: schema.partidas.codigo, nombre: schema.partidas.nombre }).from(schema.partidas).where(eq(schema.partidas.id, pid)).limit(1))[0] ?? null
     : null;
-  res.json({ oc, lineas, aprobaciones, proveedor, proyecto, partida });
+  const pago = await pagoDeOc(db, oc);
+  res.json({ oc, lineas, aprobaciones, proveedor, proyecto, partida, pago });
 });
 
 // PATCH /api/logistica/ordenes-compra/:id/partida · vincular/desvincular partida (todas las líneas)
@@ -807,7 +813,7 @@ router.post('/ordenes-compra/:id/enviar-aprobacion', async (req, res) => {
 // POST /api/logistica/ordenes-compra/:id/pagar · Finanzas sube comprobante → pagada + auto-gasto
 router.post('/ordenes-compra/:id/pagar', ocUpload.single('file'), async (req, res) => {
   const ocId = String(req.params.id);
-  const { pagadoPorEmail, fechaPago, cuentaId } = req.body as Record<string, string>;
+  const { pagadoPorEmail, fechaPago, cuentaId, monto: montoRaw } = req.body as Record<string, string>;
   if (!req.file) return res.status(400).json({ error: 'comprobante de pago (captura/PDF) requerido' });
   if (!cuentaId) return res.status(400).json({ error: 'cuenta bancaria de origen requerida' });
   const [oc] = await db.select().from(schema.ordenesCompra).where(eq(schema.ordenesCompra.id, ocId)).limit(1);
@@ -816,8 +822,24 @@ router.post('/ordenes-compra/:id/pagar', ocUpload.single('file'), async (req, re
     return res.status(400).json({ error: 'Solo se paga una OC aprobada/emitida' });
   }
   if (oc.estadoPago === 'pagada') return res.status(400).json({ error: 'OC ya pagada' });
+  // Un pago ya empezado desde Tesorería manda: aquí se crearía un gasto duplicado sin movimiento
+  // (el insert del movimiento es idempotente por OC). Que lo terminen por donde lo empezaron.
+  const [movVivo] = await db.select({ id: schema.movimientos.id }).from(schema.movimientos)
+    .where(and(eq(schema.movimientos.ordenCompraId, ocId), eq(schema.movimientos.anulado, false))).limit(1);
+  if (movVivo) {
+    const p = await pagoDeOc(db, oc);
+    return res.status(409).json({
+      error: `Esta OC ya tiene pagos registrados en caja (${p.pagado.toFixed(2)} de ${p.objetivo.toFixed(2)}). Completa el saldo desde Finanzas → Registrar movimiento → Pago.`,
+      pago: p,
+    });
+  }
   const ocTc = oc.moneda === 'PEN' || !oc.moneda ? 1 : Number((req.body as Record<string, string>).tipoCambio ?? 0); // H3.1
   if (oc.moneda && oc.moneda !== 'PEN' && !(ocTc > 0)) return res.status(400).json({ error: `OC en ${oc.moneda} requiere tipoCambio > 0` });
+  // monto opcional: por defecto se paga el total de la OC (comportamiento histórico).
+  // Con monto < total el pago queda PARCIAL y la OC sigue en la cola con su saldo.
+  const montoPago = montoRaw ? Number(montoRaw) : Number(oc.total);
+  if (!(montoPago > 0)) return res.status(400).json({ error: 'monto debe ser > 0' });
+  if (montoPago > Number(oc.total) + 0.005) return res.status(400).json({ error: `El monto (${montoPago.toFixed(2)}) excede el total de la OC (${Number(oc.total).toFixed(2)})` });
   const fechaPagoEff = fechaPago || new Date().toISOString().slice(0, 10);
   const cerrado = await periodoCerradoDeFecha(fechaPagoEff); // H1.1 · no pagar en periodo cerrado
   if (cerrado) return res.status(423).json({ error: `Periodo ${cerrado} cerrado · no se permite pagar con fecha retroactiva` });
@@ -849,6 +871,7 @@ router.post('/ordenes-compra/:id/pagar', ocUpload.single('file'), async (req, re
         proveedorRuc: proveedor?.ruc ?? null,
         proveedorRazon: proveedor?.razonSocial ?? null,
         moneda: oc.moneda,
+        tipoCambio: oc.moneda === 'PEN' ? null : ocTc.toFixed(4), // la CxP en USD lo exige
         descripcionItem: `Pago ${oc.numero}`,
         subtotal: oc.subtotalSinIgv,
         igv: oc.igv,
@@ -858,9 +881,10 @@ router.post('/ordenes-compra/:id/pagar', ocUpload.single('file'), async (req, re
       }).returning();
 
       // Movimiento Egreso de caja · idempotente (no recrear si la OC ya tiene movimiento)
-      const [movPrev] = await tx.select({ id: schema.movimientos.id }).from(schema.movimientos).where(eq(schema.movimientos.ordenCompraId, oc.id)).limit(1);
+      const [movPrev] = await tx.select({ id: schema.movimientos.id }).from(schema.movimientos).where(and(eq(schema.movimientos.ordenCompraId, oc.id), eq(schema.movimientos.anulado, false))).limit(1);
+      let movId: string | null = movPrev?.id ?? null;
       if (!movPrev) {
-        await tx.insert(schema.movimientos).values({
+        const [movNuevo] = await tx.insert(schema.movimientos).values({
           fecha,
           proyectoId: oc.proyectoId,
           tipoMovimiento: 'Egreso',
@@ -868,7 +892,7 @@ router.post('/ordenes-compra/:id/pagar', ocUpload.single('file'), async (req, re
           fuenteMovimiento: 'Proveedor',
           clienteNombre: proveedor?.razonSocial ?? null,
           moneda: oc.moneda,
-          monto: oc.total,
+          monto: montoPago.toFixed(2),
           descripcion: `Pago ${oc.numero}`,
           gastoId: gasto?.id ?? null,
           subtipo: 'Pago OC',
@@ -878,23 +902,46 @@ router.post('/ordenes-compra/:id/pagar', ocUpload.single('file'), async (req, re
           subtotal: oc.subtotalSinIgv,
           igv: oc.igv,
           userId: req.user!.id, // H1.2 · trazabilidad
-          tipoCambio: ocTc.toFixed(4), montoBase: (Number(oc.total) * ocTc).toFixed(2), // H3.1
+          tipoCambio: ocTc.toFixed(4), montoBase: (montoPago * ocTc).toFixed(2), // H3.1
+        }).returning({ id: schema.movimientos.id });
+        movId = movNuevo?.id ?? null;
+      }
+
+      // La CxP nace del devengo (el gasto), no de la OC. Al pagar desde aquí el gasto se crea
+      // en el acto, así que su cuenta por pagar se crea con él y el pago se aplica encima:
+      // un pago parcial deja saldo vivo en el sub-mayor en vez de desaparecer.
+      if (gasto && movId) {
+        const doc = await crearDocumentoDesdeGasto(tx, gasto);
+        if (doc) {
+          await aplicarPagoAOrigen(tx, {
+            docOrigenTipo: 'gasto', docOrigenId: gasto.id, movimientoId: movId,
+            monto: montoPago, fecha, userId: req.user!.id,
+          });
+        }
+      }
+
+      // El comprobante es el sustento del MOVIMIENTO (mismo almacén que el resto de la caja).
+      // comprobante_pago_nas_path se mantiene por compatibilidad con GET /doc/comprobante.
+      if (movId) {
+        await tx.insert(schema.documentoAdjunto).values({
+          entidadTipo: 'movimiento', entidadId: movId, docTipo: 'voucher',
+          nasPath: comprobantePath, nombreArchivo: filename, subidoPor: req.user!.id, fecha,
         });
       }
 
-      const [updated] = await tx.update(schema.ordenesCompra).set({
-        estadoPago: 'pagada',
-        pagadoEn: new Date(),
-        pagadoPorEmail: pagadoPorEmail ?? null,
+      await tx.update(schema.ordenesCompra).set({
         comprobantePagoNasPath: comprobantePath,
         gastoId: gasto?.id ?? null,
         updatedAt: new Date(),
-      }).where(eq(schema.ordenesCompra.id, ocId)).returning();
-      return { updated, gastoId: gasto?.id ?? null };
+      }).where(eq(schema.ordenesCompra.id, ocId));
+      // estado_pago NO se escribe a mano: se deriva de los movimientos vivos de la OC
+      const pago = await sincronizarPagoOc(tx, ocId, { email: pagadoPorEmail ?? req.user!.email });
+      const [updated] = await tx.select().from(schema.ordenesCompra).where(eq(schema.ordenesCompra.id, ocId)).limit(1);
+      return { updated, gastoId: gasto?.id ?? null, pago };
     });
 
-    await audit(req, { action: 'pago_oc', entityType: 'orden_compra', entityId: oc.id, after: { numero: oc.numero, total: oc.total, cuentaId, fechaPago: fechaPagoEff } });
-    res.json({ oc: result.updated, gastoId: result.gastoId, comprobantePath });
+    await audit(req, { action: 'pago_oc', entityType: 'orden_compra', entityId: oc.id, after: { numero: oc.numero, total: oc.total, cuentaId, fechaPago: fechaPagoEff, estadoPago: result.pago?.estadoPago ?? null } });
+    res.json({ oc: result.updated, gastoId: result.gastoId, comprobantePath, pago: result.pago });
   } catch (e) {
     res.status(502).json({ error: (e as Error).message });
   }

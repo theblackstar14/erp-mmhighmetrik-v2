@@ -1647,10 +1647,34 @@ async function precloseBloqueos(periodo: string) {
     { tipo: 'movimientosSinCuenta', count: r.resumen.movimientosSinCuenta, detalle: 'movimientos sin cuenta bancaria (captura parcial)' },
     { tipo: 'docLinkFaltante', count: r.config.docLinkFaltante.length, detalle: 'movimientos sin documento ligado (no reconciliables con legacy)' },
     { tipo: 'docMultiMovimiento', count: docMulti, detalle: 'documentos con >1 movimiento ligado (verificar pago parcial vs doble)' },
-    { tipo: 'conciliacionPendiente', count: conPend, detalle: 'líneas de extracto bancario sin conciliar' },
-    { tipo: 'conciliacionDiferencia', count: conDif, detalle: 'líneas de extracto marcadas como diferencia' },
+    { tipo: 'conciliacionPendiente', count: conPend, detalle: 'líneas de extracto bancario sin decidir (ni cruzadas ni explicadas)' },
   ].filter((b) => b.count > 0);
-  return { bloqueos, resumen: r.resumen, conciliacion: { pendiente: conPend, diferencia: conDif, total: concil.length }, diff: r.oficial.diff };
+  // Una partida conciliatoria tipificada (depósito en tránsito, cheque no cobrado) es NORMAL al
+  // cierre: ya está explicada. No bloquea; lo que importa es su antigüedad.
+  const advertencias = [
+    { tipo: 'partidasConciliatorias', count: conDif, detalle: 'partidas conciliatorias vigentes al cierre (explicadas, pendientes de limpiar)' },
+    { tipo: 'egresosSinSustento', count: await egresosSinSustento(periodo), detalle: 'egresos de cuenta bancaria sin voucher/comprobante adjunto' },
+  ].filter((a) => a.count > 0);
+  return { bloqueos, advertencias, resumen: r.resumen, conciliacion: { pendiente: conPend, diferencia: conDif, total: concil.length }, diff: r.oficial.diff };
+}
+
+// Egresos bancarios del periodo sin sustento documental adjunto (documento_adjunto · entidadTipo='movimiento').
+// ADVERTENCIA, no bloqueo: el histórico pre-feature no tiene adjuntos y cerraría imposible el mes.
+async function egresosSinSustento(periodo: string): Promise<number> {
+  const { fechaInicio, fechaFin } = partesPeriodo(periodo);
+  const egresos = await db.select({ id: schema.movimientos.id })
+    .from(schema.movimientos)
+    .innerJoin(schema.cuentasBancarias, eq(schema.movimientos.cuentaId, schema.cuentasBancarias.id))
+    .where(and(
+      gte(schema.movimientos.fecha, fechaInicio), lte(schema.movimientos.fecha, fechaFin),
+      eq(schema.movimientos.tipoMovimiento, 'Egreso'), eq(schema.movimientos.anulado, false),
+      eq(schema.cuentasBancarias.tipo, 'banco'),
+    ));
+  if (!egresos.length) return 0;
+  const conDoc = new Set((await db.select({ entidadId: schema.documentoAdjunto.entidadId })
+    .from(schema.documentoAdjunto)
+    .where(eq(schema.documentoAdjunto.entidadTipo, 'movimiento'))).map((r) => r.entidadId));
+  return egresos.filter((e) => !conDoc.has(e.id)).length;
 }
 
 // F4.2 · snapshot de estabilidad · idempotente 1/día/periodo (onConflictDoNothing) · no-throw.
@@ -1683,9 +1707,9 @@ router.get('/preclose-check', async (req, res) => {
   const periodo = String(req.query.periodo ?? '');
   if (!/^\d{4}-\d{2}$/.test(periodo)) return res.status(400).json({ error: 'periodo requerido (YYYY-MM)' });
   const cfg = await getContabilidadConfig();
-  const { bloqueos, resumen, conciliacion, diff } = await precloseBloqueos(periodo);
+  const { bloqueos, advertencias, resumen, conciliacion, diff } = await precloseBloqueos(periodo);
   // F4.1 · bajo PARALLEL los bloqueos son DUROS (solo se cruzan con force+motivo+audit en el cierre).
-  res.json({ periodo, ok: bloqueos.length === 0, bloqueos, resumen, conciliacion, parallel: cfg.parallel, cutover: cfg.cutover });
+  res.json({ periodo, ok: bloqueos.length === 0, bloqueos, advertencias, resumen, conciliacion, parallel: cfg.parallel, cutover: cfg.cutover });
   // F4.2 · captura idempotente bajo parallel (fire-and-forget).
   if (cfg.parallel) void capturarSnapshot(periodo, resumen, diff, conciliacion.pendiente, cfg.cutover, true, 'auto');
 });

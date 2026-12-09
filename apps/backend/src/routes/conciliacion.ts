@@ -4,7 +4,7 @@
  * matcher determinístico (monto/fecha/referencia · sin IA), aprobar/rechazar match.
  * Read-only sobre F3/CUTOVER · solo escribe en extractos_bancarios / extracto_lineas.
  */
-import { db, schema } from '@erp/db';
+import { PARTIDA_TIPOS, db, schema } from '@erp/db';
 import { and, desc, eq, gte, inArray, isNull, lte, ne, sql } from 'drizzle-orm';
 import { Router } from 'express';
 import multer from 'multer';
@@ -135,16 +135,23 @@ router.post('/importar', upload.single('file'), async (req, res) => {
   // Una línea con la MISMA fecha+monto+N° de operación ya importada antes entra como 'ignorado'
   // (no re-concilia ni re-suma). Sin N° de operación no hay dedup: montos repetidos el mismo día
   // son reales en el BCP (4× 951.25 el 03-01) y marcarlos sería perder plata del extracto.
-  let yaImportadas = new Set<string>();
+  // Carga diaria: cada import del mes repite lo ya cargado. El N° de operación desambigua…
+  // salvo que no venga: en noviembre 25 de 294 líneas (24 ITF + 1 mantenimiento) no lo traen y
+  // volvían a entrar en CADA carga. El SALDO CORRIDO sí las distingue (el saldo después de cada
+  // movimiento es único aunque el monto se repita), así que es la segunda llave.
+  let porOp = new Set<string>();
+  let porSaldo = new Set<string>();
   if (cuentaId) {
-    const previas = await db.select({ fecha: schema.extractoLineas.fecha, monto: schema.extractoLineas.monto, ref: schema.extractoLineas.referencia })
+    const previas = await db.select({ fecha: schema.extractoLineas.fecha, monto: schema.extractoLineas.monto, ref: schema.extractoLineas.referencia, saldo: schema.extractoLineas.saldo })
       .from(schema.extractoLineas)
       .innerJoin(schema.extractosBancarios, eq(schema.extractoLineas.extractoId, schema.extractosBancarios.id))
       .where(eq(schema.extractosBancarios.cuentaId, cuentaId));
-    yaImportadas = new Set(previas.filter((p) => p.ref).map((p) => `${p.fecha}|${Number(p.monto).toFixed(2)}|${normOp(p.ref)}`));
+    porOp = new Set(previas.filter((p) => p.ref).map((p) => `${p.fecha}|${Number(p.monto).toFixed(2)}|${normOp(p.ref)}`));
+    porSaldo = new Set(previas.filter((p) => p.saldo != null).map((p) => `${p.fecha}|${Number(p.monto).toFixed(2)}|${Number(p.saldo).toFixed(2)}`));
   }
-  const esDuplicada = (l: { fecha: string; monto: number; referencia: string | null }) =>
-    !!l.referencia && yaImportadas.has(`${l.fecha}|${l.monto.toFixed(2)}|${normOp(l.referencia)}`);
+  const esDuplicada = (l: { fecha: string; monto: number; referencia: string | null; saldo: number | null }) =>
+    (!!l.referencia && porOp.has(`${l.fecha}|${l.monto.toFixed(2)}|${normOp(l.referencia)}`)) ||
+    (l.saldo != null && porSaldo.has(`${l.fecha}|${l.monto.toFixed(2)}|${l.saldo.toFixed(2)}`));
   const duplicadas = limpias.filter(esDuplicada).length;
 
   try {
@@ -157,7 +164,7 @@ router.post('/importar', upload.single('file'), async (req, res) => {
     await db.insert(schema.extractoLineas).values(limpias.map((l) => ({
       extractoId: ext!.id, fecha: l.fecha, descripcion: l.descripcion, referencia: l.referencia,
       monto: l.monto.toFixed(2), moneda: l.moneda, saldo: l.saldo != null ? l.saldo.toFixed(2) : null,
-      estado: esDuplicada(l) ? ('ignorado' as const) : ('pendiente' as const),
+      estado: esDuplicada(l) ? ('duplicado' as const) : ('pendiente' as const),
     })));
     await audit(req, { action: 'importar_extracto', entityType: 'extracto_bancario', entityId: ext!.id, after: { archivo: req.file.originalname, filas: limpias.length, cuentaId, duplicadas } });
     const matched = await autoMatch(ext!.id); // matcher determinístico inmediato (sugerencias)
@@ -250,6 +257,66 @@ router.get('/:id/lineas', async (req, res) => {
     })),
   });
 });
+
+// Carga diaria: el "extracto" (un archivo) deja de ser la unidad de trabajo. La bandeja se pide
+// por CUENTA + RANGO, que es como se concilia de verdad; el archivo queda solo como procedencia.
+router.get('/lineas', async (req, res) => {
+  const { cuenta, desde, hasta } = req.query as { cuenta?: string; desde?: string; hasta?: string };
+  if (!cuenta) return res.status(400).json({ error: 'cuenta requerida' });
+  const F = /^\d{4}-\d{2}-\d{2}$/;
+  const conds = [eq(schema.extractosBancarios.cuentaId, cuenta)];
+  if (desde && F.test(desde)) conds.push(gte(schema.extractoLineas.fecha, desde));
+  if (hasta && F.test(hasta)) conds.push(lte(schema.extractoLineas.fecha, hasta));
+  const lineas = await db.select({ l: schema.extractoLineas, archivo: schema.extractosBancarios.nombreArchivo })
+    .from(schema.extractoLineas)
+    .innerJoin(schema.extractosBancarios, eq(schema.extractoLineas.extractoId, schema.extractosBancarios.id))
+    .where(and(...conds))
+    .orderBy(schema.extractoLineas.fecha);
+  const movIds = [...new Set(lineas.map((x) => x.l.movimientoId).filter(Boolean) as string[])];
+  const movs = movIds.length ? await db.select().from(schema.movimientos).where(inArray(schema.movimientos.id, movIds)) : [];
+  const movMap = new Map(movs.map((m) => [m.id, m]));
+  res.json({
+    lineas: lineas.map(({ l, archivo }) => ({
+      ...l, archivo,
+      movimiento: l.movimientoId ? movMap.get(l.movimientoId) ?? null : null,
+      ...clasificarLinea(l.descripcion, Number(l.monto)),
+    })),
+  });
+});
+
+// Confirma las sugerencias de un RANGO (la versión por extracto sigue existiendo para compatibilidad).
+router.post('/confirmar-sugeridas', async (req, res) => {
+  const { cuenta, desde, hasta, incluirBaja } = req.body as { cuenta?: string; desde?: string; hasta?: string; incluirBaja?: boolean };
+  if (!cuenta) return res.status(400).json({ error: 'cuenta requerida' });
+  const F = /^\d{4}-\d{2}-\d{2}$/;
+  const conds = [eq(schema.extractosBancarios.cuentaId, cuenta), eq(schema.extractoLineas.estado, 'pendiente'), sql`${schema.extractoLineas.movimientoId} is not null`];
+  if (desde && F.test(desde)) conds.push(gte(schema.extractoLineas.fecha, desde));
+  if (hasta && F.test(hasta)) conds.push(lte(schema.extractoLineas.fecha, hasta));
+  const rows = await db.select({ l: schema.extractoLineas }).from(schema.extractoLineas)
+    .innerJoin(schema.extractosBancarios, eq(schema.extractoLineas.extractoId, schema.extractosBancarios.id))
+    .where(and(...conds));
+  const lineas = rows.map((r) => r.l);
+  const resultado = await confirmarLote(lineas, incluirBaja === true, req.user!.id);
+  await audit(req, { action: 'conciliar_lote', entityType: 'cuenta_bancaria', entityId: cuenta, after: { ...resultado, desde, hasta } });
+  res.json(resultado);
+});
+
+// Núcleo compartido por las dos variantes de confirmación en lote.
+async function confirmarLote(lineas: (typeof schema.extractoLineas.$inferSelect)[], incluirBaja: boolean, userId: string) {
+  const candidatas = lineas.filter((l) => incluirBaja || l.confianza !== 'baja');
+  if (!candidatas.length) return { conciliadas: 0, saltadas: lineas.length, bajaExcluidas: 0, motivo: 'sin sugerencias confirmables (las de confianza baja se revisan a mano)' };
+  const movs = await db.select().from(schema.movimientos).where(inArray(schema.movimientos.id, candidatas.map((l) => l.movimientoId!)));
+  const movMap = new Map(movs.map((m) => [m.id, m]));
+  let conciliadas = 0, saltadas = 0;
+  for (const l of candidatas) {
+    const m = movMap.get(l.movimientoId!);
+    const dirLinea = Number(l.monto) >= 0 ? 'Ingreso' : 'Egreso';
+    if (!m || m.anulado || (m.tipoMovimiento !== dirLinea && !m.transferenciaId)) { saltadas++; continue; }
+    await db.update(schema.extractoLineas).set({ estado: 'conciliado', matchedPor: userId, matchedEn: new Date() }).where(eq(schema.extractoLineas.id, l.id));
+    conciliadas++;
+  }
+  return { conciliadas, saltadas, bajaExcluidas: lineas.length - candidatas.length };
+}
 
 // F6 · POST /:id/confirmar-sugeridas · aprueba en lote las sugerencias del matcher.
 // Las de confianza BAJA (empates de monto/fecha) quedan FUERA por defecto: esas las revisa
@@ -350,15 +417,30 @@ router.post('/lineas/:id/conciliar', async (req, res) => {
   await audit(req, { action: 'conciliar', entityType: 'extracto_linea', entityId: l!.id, after: { movimientoId, monto: l!.monto } });
   res.json({ linea: l });
 });
-// POST /lineas/:id/estado · marcar diferencia / ignorado / pendiente
+// POST /lineas/:id/estado · tipifica la línea como PARTIDA CONCILIATORIA, o la devuelve a pendiente.
+// Ya no existe "ignorar": una línea del banco es plata que se movió y tiene que explicarse. Lo que
+// el sistema detecta como repetido al re-importar queda en 'duplicado' y eso no lo pone una persona.
 router.post('/lineas/:id/estado', async (req, res) => {
-  const { estado, motivo } = req.body as { estado?: string; motivo?: string };
-  if (!['pendiente', 'diferencia', 'ignorado'].includes(String(estado))) return res.status(400).json({ error: 'estado inválido' });
+  const { estado, motivo, partidaTipo } = req.body as { estado?: string; motivo?: string; partidaTipo?: string };
+  if (!['pendiente', 'diferencia'].includes(String(estado))) {
+    return res.status(400).json({ error: "estado inválido · usa 'diferencia' (partida conciliatoria) o 'pendiente'" });
+  }
   const set: Record<string, unknown> = { estado };
-  if (estado === 'pendiente' || estado === 'ignorado') { set.movimientoId = null; set.matchedPor = null; set.matchedEn = null; }
+  if (estado === 'diferencia') {
+    if (!PARTIDA_TIPOS.includes(String(partidaTipo) as (typeof PARTIDA_TIPOS)[number])) {
+      return res.status(400).json({ error: `partidaTipo requerido · ${PARTIDA_TIPOS.join(' | ')}` });
+    }
+    if (!String(motivo ?? '').trim()) return res.status(400).json({ error: 'motivo obligatorio: por qué esta línea no cruza' });
+    set.partidaTipo = partidaTipo;
+    set.motivo = String(motivo).trim();
+    set.movimientoId = null; set.matchedPor = null; set.matchedEn = null;
+  } else {
+    set.partidaTipo = null; set.motivo = null;
+    set.movimientoId = null; set.matchedPor = null; set.matchedEn = null;
+  }
   const [l] = await db.update(schema.extractoLineas).set(set).where(eq(schema.extractoLineas.id, req.params.id!)).returning();
   if (!l) return res.status(404).json({ error: 'Línea no encontrada' });
-  await audit(req, { action: 'conciliacion_estado', entityType: 'extracto_linea', entityId: l.id, after: { estado }, motivo: motivo ?? null });
+  await audit(req, { action: 'conciliacion_estado', entityType: 'extracto_linea', entityId: l.id, after: { estado, partidaTipo: set.partidaTipo ?? null }, motivo: motivo ?? null });
   res.json({ linea: l });
 });
 
@@ -393,7 +475,15 @@ router.get('/metricas', async (req, res) => {
   });
 });
 
-// ── Panel de RESUMEN de conciliación (Fase 1 · read-only) · saldo banco vs libro (104x) + puente ──
+// ── ACTA DE CONCILIACIÓN BANCARIA (opción A) ────────────────────────────────────────────
+// El movimiento es dueño del 104x; esto NO inventa asientos. Compara los dos saldos que una
+// conciliación bancaria compara de verdad:
+//   saldo BANCO (extracto, a la fecha de corte)  vs  saldo LIBRO BANCO (apertura + movimientos)
+// y deriva las partidas que explican la diferencia. Derivadas = no se mantienen a mano, así que
+// SIEMPRE suman la diferencia. Lo único que pone una persona es el tipo y el motivo.
+//
+// Ojo: libro ≠ mayor. "tesorería vs cuenta 104x del mayor" es OTRO control y vive en
+// GET /api/contabilidad/conciliacion. Mezclarlos era el motivo de que el panel nunca cuadrara.
 router.get('/resumen', async (req, res) => {
   const cuentaId = String(req.query.cuenta ?? '');
   const periodo = String(req.query.periodo ?? '');
@@ -403,92 +493,143 @@ router.get('/resumen', async (req, res) => {
 
   const [ay, mo] = periodo.split('-').map(Number) as [number, number];
   const desde = `${periodo}-01`;
-  const hasta = `${periodo}-${String(new Date(ay, mo, 0).getDate()).padStart(2, '0')}`;
+  const hasta = `${periodo}-${String(new Date(ay, mo, 0).getDate()).padStart(2, '0')}`; // fecha de corte
   const n = (x: unknown) => Number(x ?? 0);
   const r2 = (x: number) => Number(x.toFixed(2));
   const hoyMs = Date.now();
   const aging = (f: string) => Math.max(0, Math.round((hoyMs - new Date(`${f}T00:00:00Z`).getTime()) / 86400000));
 
-  // Líneas del extracto de esta cuenta en el periodo
+  // ── Lado BANCO · todas las líneas de la cuenta HASTA el corte (arrastre incluido) ──
   const lineas = await db.select({
       id: schema.extractoLineas.id, fecha: schema.extractoLineas.fecha, desc: schema.extractoLineas.descripcion,
-      monto: schema.extractoLineas.monto, saldo: schema.extractoLineas.saldo, estado: schema.extractoLineas.estado, movimientoId: schema.extractoLineas.movimientoId,
+      ref: schema.extractoLineas.referencia, monto: schema.extractoLineas.monto, saldo: schema.extractoLineas.saldo,
+      estado: schema.extractoLineas.estado, movimientoId: schema.extractoLineas.movimientoId,
+      partidaTipo: schema.extractoLineas.partidaTipo, motivo: schema.extractoLineas.motivo,
+      extractoId: schema.extractoLineas.extractoId,
     }).from(schema.extractoLineas)
     .innerJoin(schema.extractosBancarios, eq(schema.extractoLineas.extractoId, schema.extractosBancarios.id))
-    .where(and(eq(schema.extractosBancarios.cuentaId, cuentaId), gte(schema.extractoLineas.fecha, desde), lte(schema.extractoLineas.fecha, hasta)))
+    .where(and(eq(schema.extractosBancarios.cuentaId, cuentaId), lte(schema.extractoLineas.fecha, hasta)))
     .orderBy(schema.extractoLineas.fecha);
+  const vivas = lineas.filter((l) => l.estado !== 'duplicado' && l.estado !== 'ignorado'); // duplicado no es plata
 
-  // Saldo banco · PRIORIDAD: el "RESUMEN DEL MES" impreso por el banco (saldo_final del extracto).
-  // Fallbacks (extractos sin resumen, p.ej. CSV): columna saldo de la última línea → suma de movimientos.
-  const extractosCta = await db.select().from(schema.extractosBancarios).where(eq(schema.extractosBancarios.cuentaId, cuentaId));
-  const extPeriodo = extractosCta
-    .filter((e) => e.saldoFinal != null)
+  // Saldo banco · el impreso por el banco MANDA, y se busca el del periodo consultado
+  // (antes tomaba el extracto más reciente de la cuenta, diera igual el mes).
+  const extractos = await db.select().from(schema.extractosBancarios).where(eq(schema.extractosBancarios.cuentaId, cuentaId));
+  const extIds = new Set(lineas.filter((l) => l.fecha >= desde).map((l) => l.extractoId));
+  const extDelPeriodo = extractos
+    .filter((e) => extIds.has(e.id) && e.saldoFinal != null)
     .sort((a, b) => +new Date(b.importadoEn) - +new Date(a.importadoEn))[0] ?? null;
-  const oficial = extPeriodo?.saldoFinal != null ? n(extPeriodo.saldoFinal) : null;
-  const oficialAnterior = extPeriodo?.saldoAnterior != null ? n(extPeriodo.saldoAnterior) : null;
-
-  const conSaldo = lineas.filter((l) => l.saldo != null);
-  const sumMovs = lineas.reduce((s, l) => s + n(l.monto), 0);
+  const oficial = extDelPeriodo?.saldoFinal != null ? n(extDelPeriodo.saldoFinal) : null;
+  const oficialAnterior = extDelPeriodo?.saldoAnterior != null ? n(extDelPeriodo.saldoAnterior) : null;
+  const delPeriodo = vivas.filter((l) => l.fecha >= desde);
+  const sumPeriodo = delPeriodo.reduce((s, l) => s + n(l.monto), 0);
+  const conSaldo = delPeriodo.filter((l) => l.saldo != null);
   const viaColumna = conSaldo.length ? n(conSaldo[conSaldo.length - 1]!.saldo) : null;
-  let viaMovimientos: number | null = null, estimado = false;
-  if (oficialAnterior != null) { viaMovimientos = r2(oficialAnterior + sumMovs); }
-  else if (conSaldo.length) { const p = conSaldo[0]!; viaMovimientos = r2(n(p.saldo) - n(p.monto) + sumMovs); }
-  else { estimado = oficial == null; viaMovimientos = r2(sumMovs); }
-  const saldoBanco = oficial ?? viaColumna ?? viaMovimientos ?? 0;
-  // con saldo oficial: "inconsistente" pasa a significar "la lectura del PDF perdió movimientos"
-  // (anterior + Σ líneas ≠ final impreso) · sin oficial: columna vs suma, como antes
+  const viaMovimientos = oficialAnterior != null ? r2(oficialAnterior + sumPeriodo) : viaColumna;
+  const saldoBanco = oficial ?? viaColumna ?? r2(sumPeriodo);
   const lecturaPerdida = oficial != null && viaMovimientos != null ? r2(oficial - viaMovimientos) : null;
-  const inconsistente = oficial != null
-    ? lecturaPerdida != null && Math.abs(lecturaPerdida) > 0.5
-    : viaColumna != null && viaMovimientos != null && Math.abs(viaColumna - viaMovimientos) > 0.5;
 
-  // Saldo libro = Σ(debe − haber) de la cuenta 104x de esta cuenta bancaria, hasta fin de periodo
-  const cc = cuenta.cuentaContable;
-  let saldoLibro = 0;
-  if (cc) {
-    const [lib] = await db.select({ v: sql<number>`coalesce(sum(${schema.asientosLineas.debe} - ${schema.asientosLineas.haber}),0)::float8` })
+  // ── Lado LIBRO · apertura de la cuenta + movimientos hasta el corte ──
+  // La apertura vive en el asiento origen='apertura' (WS1), no en una columna de la cuenta.
+  let apertura = 0;
+  if (cuenta.cuentaContable) {
+    const [ap] = await db.select({ v: sql<number>`coalesce(sum(${schema.asientosLineas.debe} - ${schema.asientosLineas.haber}),0)::float8` })
       .from(schema.asientosLineas).innerJoin(schema.asientos, eq(schema.asientosLineas.asientoId, schema.asientos.id))
-      .where(and(sql`${schema.asientosLineas.cuenta} LIKE ${cc + '%'}`, lte(schema.asientos.fecha, hasta), ne(schema.asientos.status, 'anulado')));
-    saldoLibro = n(lib?.v);
+      .where(and(eq(schema.asientos.origen, 'apertura'), ne(schema.asientos.status, 'anulado'), sql`${schema.asientosLineas.cuenta} LIKE ${cuenta.cuentaContable + '%'}`));
+    apertura = n(ap?.v);
   }
-
-  const diferencia = r2(saldoBanco - saldoLibro);
-  const estado = Math.abs(diferencia) <= 1.0 ? 'cuadrado' : 'descuadrado';
-
-  // Partidas BANCO → LIBRO (líneas pendientes, clasificadas por glosa)
-  const clasifBanco = (d: string | null, monto: number) => {
-    const s = (d ?? '').toUpperCase();
-    if (/ITF/.test(s)) return 'itf';
-    if (/COMIS|COM\.|COM /.test(s)) return 'comisiones';
-    if (/INTER[EÉ]S/.test(s)) return 'intereses';
-    if (/MANTEN|PORTES|ENVIO|SEGURO/.test(s)) return 'debitos_automaticos';
-    return monto > 0 ? 'creditos_no_registrados' : 'debitos_automaticos';
-  };
-  const bancoNoLibro = lineas.filter((l) => l.estado !== 'conciliado')
-    .map((l) => ({ id: l.id, fecha: l.fecha, desc: l.desc, monto: n(l.monto), clase: clasifBanco(l.desc, n(l.monto)), aging: aging(l.fecha) }));
-
-  // Partidas LIBRO → BANCO (movimientos de la cuenta no conciliados)
   const movs = await db.select().from(schema.movimientos)
-    .where(and(eq(schema.movimientos.cuentaId, cuentaId), gte(schema.movimientos.fecha, desde), lte(schema.movimientos.fecha, hasta), ne(schema.movimientos.anulado, true)));
-  const concMovIds = new Set(lineas.filter((l) => l.movimientoId).map((l) => l.movimientoId));
-  const clasifLibro = (m: typeof schema.movimientos.$inferSelect) => {
-    if (m.transferenciaId || /TRANSFER/.test((m.naturalezaContable ?? '').toUpperCase())) return 'transferencias_pendientes';
-    if (/CHEQUE/.test(`${m.tipoComprobante ?? ''} ${m.subtipo ?? ''}`.toUpperCase())) return 'cheques_pendientes';
-    return m.tipoMovimiento === 'Ingreso' ? 'depositos_en_transito' : 'cheques_pendientes';
+    .where(and(eq(schema.movimientos.cuentaId, cuentaId), lte(schema.movimientos.fecha, hasta), ne(schema.movimientos.anulado, true)));
+  const signo = (m: typeof schema.movimientos.$inferSelect) => (m.tipoMovimiento === 'Ingreso' ? n(m.montoBase ?? m.monto) : -n(m.montoBase ?? m.monto));
+  const saldoLibro = r2(apertura + movs.reduce((s, m) => s + signo(m), 0));
+
+  // ── Partidas · DERIVADAS de los dos lados, acumuladas hasta el corte ──
+  const casoAuto = (d: string | null, monto: number) => {
+    const c = clasificarLinea(d, monto).caso;
+    if (c === 'itf' || c === 'cargo_banco') return 'cargo_banco_no_registrado';
+    return monto > 0 ? 'abono_no_registrado' : 'cargo_banco_no_registrado';
   };
-  const libroNoBanco = movs.filter((m) => !concMovIds.has(m.id))
-    .map((m) => ({ id: m.id, fecha: m.fecha, desc: m.descripcion ?? m.clienteNombre, monto: m.tipoMovimiento === 'Ingreso' ? n(m.monto) : -n(m.monto), clase: clasifLibro(m), aging: aging(m.fecha) }));
+  const bancoNoLibro = vivas.filter((l) => l.estado !== 'conciliado').map((l) => ({
+    id: l.id, fecha: l.fecha, desc: l.desc, ref: l.ref, monto: n(l.monto),
+    tipo: l.partidaTipo ?? casoAuto(l.desc, n(l.monto)),
+    tipificada: !!l.partidaTipo, motivo: l.motivo, aging: aging(l.fecha),
+  }));
+  const conciliados = new Set(vivas.filter((l) => l.movimientoId && l.estado === 'conciliado').map((l) => l.movimientoId));
+  const tipoLibro = (m: typeof schema.movimientos.$inferSelect) => {
+    if (/CHEQUE/.test(`${m.tipoComprobante ?? ''} ${m.subtipo ?? ''}`.toUpperCase())) return 'cheque_no_cobrado';
+    return m.tipoMovimiento === 'Ingreso' ? 'deposito_transito' : 'cheque_no_cobrado';
+  };
+  const libroNoBanco = movs.filter((m) => !conciliados.has(m.id)).map((m) => ({
+    id: m.id, fecha: String(m.fecha), desc: m.descripcion ?? m.clienteNombre, ref: m.numOperacion,
+    monto: r2(signo(m)), tipo: tipoLibro(m), aging: aging(String(m.fecha)),
+  }));
 
-  const total = lineas.length;
-  const conc = lineas.filter((l) => l.estado === 'conciliado').length;
+  // ── Cuadre · por construcción: banco − libro = Σ(banco no libro) − Σ(libro no banco) + desfase ──
+  const diferencia = r2(saldoBanco - saldoLibro);
+  const sumBanco = r2(bancoNoLibro.reduce((s, p) => s + p.monto, 0));
+  const sumLibro = r2(libroNoBanco.reduce((s, p) => s + p.monto, 0));
+  // Desfase de arranque: el extracto arrastra saldo de antes de que existiera el ERP. Si la
+  // apertura de la cuenta no está cargada, esto lo delata en vez de esconderlo en "descuadrado".
+  const desfaseApertura = r2(diferencia - (sumBanco - sumLibro));
+  const cuadra = Math.abs(desfaseApertura) <= 1.0;
 
+  const sinTipificar = bancoNoLibro.filter((p) => !p.tipificada).length;
+  // El desfase es, en álgebra, (saldo que el banco traía antes de la primera línea importada)
+  // − (apertura cargada en el libro). Dos causas posibles, y conviene decir cuál:
+  const mesesConLinea = new Set(vivas.map((l) => String(l.fecha).slice(0, 7)));
+  const mesesSinExtracto: string[] = [];
+  if (vivas.length) {
+    const d = new Date(`${String(vivas[0]!.fecha).slice(0, 7)}-01T00:00:00Z`);
+    const tope = new Date(`${periodo}-01T00:00:00Z`);
+    while (d <= tope) {
+      const k = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+      if (!mesesConLinea.has(k)) mesesSinExtracto.push(k);
+      d.setUTCMonth(d.getUTCMonth() + 1);
+    }
+  }
+  const diagnostico = cuadra ? null
+    : !vivas.length ? 'No hay ningún extracto cargado para esta cuenta en este periodo: carga el estado de cuenta del banco.'
+    : mesesSinExtracto.length ? `Faltan extractos de ${mesesSinExtracto.length} mes(es): ${mesesSinExtracto.join(', ')}. Sin ellos el lado del banco está incompleto y las partidas no pueden explicar la diferencia.`
+    : apertura === 0 ? 'La cuenta no tiene saldo de apertura cargado: el extracto arrastra plata de antes de que existiera el ERP.'
+    : 'El saldo de apertura del libro no coincide con el que el banco traía antes de la primera línea importada.';
   res.json({
-    cuenta: { id: cuenta.id, codigo: cuenta.codigo, descripcion: cuenta.descripcion, banco: cuenta.banco, cuentaContable: cc },
-    periodo,
-    kpis: { saldoBanco: r2(saldoBanco), saldoLibro: r2(saldoLibro), diferencia, estado, partidasLibroPendientes: libroNoBanco.length, movimientosBancoPendientes: bancoNoLibro.length },
-    saldoExtracto: { viaColumna: viaColumna != null ? r2(viaColumna) : null, viaMovimientos, usado: r2(saldoBanco), estimado, inconsistente, oficial, lecturaPerdida },
+    cuenta: { id: cuenta.id, codigo: cuenta.codigo, descripcion: cuenta.descripcion, banco: cuenta.banco, cuentaContable: cuenta.cuentaContable },
+    periodo, corte: hasta,
+    kpis: {
+      saldoBanco: r2(saldoBanco), saldoLibro, diferencia,
+      estado: cuadra ? 'cuadrado' : 'descuadrado',
+      partidasLibroPendientes: libroNoBanco.length, movimientosBancoPendientes: bancoNoLibro.length,
+    },
+    acta: {
+      saldoBanco: r2(saldoBanco),
+      menosLibroNoBanco: sumLibro,      // lo que el libro tiene y el banco aún no
+      masBancoNoLibro: sumBanco,        // lo que el banco tiene y el libro aún no
+      saldoLibro,
+      desfaseApertura,                  // 0 = las partidas explican TODA la diferencia
+      cuadra,
+      aperturaCargada: apertura !== 0,
+      apertura: r2(apertura),
+      sinTipificar,
+      mesesSinExtracto,
+      diagnostico,
+    },
+    saldoExtracto: {
+      viaColumna, viaMovimientos, usado: r2(saldoBanco), oficial, lecturaPerdida,
+      estimado: oficial == null && viaColumna == null,
+      // la lectura del PDF perdió (o agregó) movimientos respecto al resumen impreso por el banco
+      inconsistente: oficial != null
+        ? lecturaPerdida != null && Math.abs(lecturaPerdida) > 0.5
+        : viaColumna != null && viaMovimientos != null && Math.abs(viaColumna - viaMovimientos) > 0.5,
+    },
     partidas: { libroNoBanco, bancoNoLibro },
-    calidad: { total, conciliados: conc, pendientes: total - conc, pctConciliado: total ? Number(((conc / total) * 100).toFixed(1)) : 100 },
+    calidad: {
+      total: vivas.length,
+      conciliados: vivas.filter((l) => l.estado === 'conciliado').length,
+      pendientes: vivas.filter((l) => l.estado === 'pendiente').length,
+      partidas: vivas.filter((l) => l.estado === 'diferencia').length,
+      duplicados: lineas.length - vivas.length,
+      pctConciliado: vivas.length ? Number(((vivas.filter((l) => l.estado === 'conciliado').length / vivas.length) * 100).toFixed(1)) : 100,
+    },
   });
 });
 
