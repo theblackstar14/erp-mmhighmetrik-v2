@@ -1287,3 +1287,92 @@ Tres decisiones (son las mismas de la sección 12) y un insumo:
    ejecutado o por lo reconocido? Lo primero refleja el costo, lo segundo cuadra con la facturación.
 4. Insumo: los APU que hay son de CASA HACIENDA SAN JUAN GRANDE. Para que esto sirva donde está la
    planilla cargada hace falta **el APU de PG0001 o el presupuesto de PG0008**.
+
+---
+
+## 20 · Por qué se hizo cada caso de uso · justificación rastreable
+
+Sigue el formato de `docs/casos-de-uso-kelly.md` §3. Cada CU lleva su origen, y el origen es
+**rastreable**: o sale de una norma que se puede citar, o de algo que Kelly dijo y está escrito en
+otro documento de este repo, o es un hallazgo de la auditoría y se dice que lo es.
+
+**No se le atribuye a Kelly lo que no pidió.** La mayoría de esta ronda nació de la revisión del
+motor, no de un pedido suyo, y presentarlo como pedido suyo sería falso y además frágil: ella es
+la primera que notaría que nunca lo pidió. Lo que sí sostiene cada arreglo es la norma, que es un
+argumento más fuerte: no se hizo porque alguien lo pidiera, se hizo porque la retención salía mal.
+
+| origen | qué significa |
+|---|---|
+| **NORMA** | Lo exige la LIR o su Reglamento. Se cita el artículo. |
+| **KELLY** | Ella lo pidió y está escrito en otro doc del repo, con la referencia. |
+| **HALLAZGO** | Salió de la auditoría de esta ronda. Nadie lo había pedido porque nadie lo había visto. |
+| **DISEÑO** | Decisión de producto para que lo anterior sea usable o auditable. |
+
+### Renta de 5.ª · oficina
+
+| CU | Origen | Por qué se hizo |
+|---|---|---|
+| CU-18 · cuota pareja | **NORMA** · art. 40 del Reglamento | Las retenciones previas se restaban por todos los meses anteriores en vez de las cubetas fijas de la norma. El año cuadraba, pero diciembre retenía 1.8×: S/ 1 960.12 donde correspondían S/ 1 083.67. Un trabajador lo nota en su boleta de diciembre. |
+| CU-19 · asignación familiar | **NORMA** · art. 40 inc. a + Ley 27735 | La asignación es permanente y afecta a renta de 5.ª, así que proyecta como el sueldo y entra a la base de las gratificaciones. Contaba hacia atrás y no hacia adelante: subproyectaba ~S/ 1 480 al año. |
+| CU-20 · ledger al calcular | **HALLAZGO** | El acumulado del año solo se escribía al cerrar la planilla. Calcular junio con mayo abierto daba retenciones previas en cero y junio retenía de más. Nadie lo había visto porque el error solo aparece si no cierras en orden. |
+| CU-21 · bono en su mes | **NORMA** · art. 40 inc. e | El impuesto de las sumas extraordinarias se retiene íntegro en el mes en que se pagan, no se diluye. Faltaba además que editar la fila recalculara, que es el flujo real: primero se calcula la planilla y después se teclean las horas extra y los bonos. |
+| CU-22 · exceso informado | **NORMA** · art. 42 | El clamp a cero impedía retener negativo, que está bien, pero se comía el dato. Si se retuvo de más hay que devolver o compensar, y para eso alguien tiene que enterarse. |
+| CU-23 · ajuste final por cese | **NORMA** · art. 42 | Todo el art. 40 es una proyección que supone que el trabajador sigue hasta diciembre. Cuando cesa, se liquida sobre lo percibido. |
+| CU-24 · la contadora puede pisar el número | **KELLY** · `PREGUNTAS-CIERRE-ALCANCE.md` §D.5 y §H.1 | Ella dijo que la cuenta contable la decide ella, y en planilla pidió "registrar el resultado, no que el sistema recalcule". El flag `renta5taManual` es la traducción de ese criterio: el sistema propone, ella dispone, y el recálculo no le pisa el número. |
+
+### Renta de 5.ª · obreros
+
+| CU | Origen | Por qué se hizo |
+|---|---|---|
+| CU-25 · el operario sí tributa | **NORMA** · 7 UIT | Era un número tecleado a mano y en la práctica quedaba en cero. Con el jornal de S/ 89.30, seis días y dominical, un operario llega a S/ 53 621 al año contra un umbral de S/ 37 450: le toca retener y no se le estaba reteniendo. |
+| CU-26 · las 52 semanas suman el impuesto | **DISEÑO** | La ley está escrita para planilla mensual y la de construcción civil es semanal. Se repartió entre las semanas que faltan del año, que es lo que hacen los divisores mensuales del art. 40 leídos de cerca. La prueba de que el criterio no inventa plata es que el año cuadra al céntimo. |
+| CU-27 · aviso de semanas faltantes | **HALLAZGO** | El acumulado sale de las semanas calculadas. Si faltan, se retiene de menos y —a diferencia de otros desvíos— no se autocorrige, porque ese ingreso no existe en el sistema. |
+| CU-28 · devolución al cesar | **NORMA** · art. 42 | Un operario que cesa en la semana 20 lleva S/ 20 623 percibidos, debajo de las 7 UIT: los S/ 472.72 retenidos hay que devolvérselos. Sin esto el ERP se quedaba con plata que no era de nadie. |
+
+### Sistema de pensiones
+
+| CU | Origen | Por qué se hizo |
+|---|---|---|
+| CU-29 · el afiliado paga su AFP | **HALLAZGO** | La ficha guarda `AFP Integra(M)` y la tabla de tasas `AFP Integra`. La búsqueda fallaba y el motor cobraba ONP 13 %: seis de ocho obreros en la semana de agosto, al fondo equivocado y más caro. Salió al abrir el ERP en el navegador, no leyendo código. |
+| CU-30 · la ficha dice la verdad | **HALLAZGO** | El selector mostraba "S.N.P." a quien está en AFP, porque el valor guardado no figuraba entre las opciones. El dato bueno nunca se perdió, pero la pantalla mentía en el campo que decide cuánto se descuenta. |
+
+### Alta de obra y gate
+
+| CU | Origen | Por qué se hizo |
+|---|---|---|
+| CU-31 · el contrato queda guardado | **HALLAZGO** | El wizard pedía número de contrato, CUI, etapa, plazo y fechas; el schema los descartaba sin error y las cinco obras los tenían en null. El Resumen decía "N° Contrato —" desde siempre. |
+| CU-32 · campo desconocido da 400 | **DISEÑO** | Es la lección del CU-31: lo que hizo invisible ese bug fue que zod descartara en silencio. Con el PATCH en modo strict, la próxima vez que alguien agregue una columna y olvide el schema, se entera el primer día. |
+| CU-33 · la obra no pasa a ejecución a medio llenar | **DISEÑO** | Cuatro de cinco obras estaban en licitación con costos reales imputados; PG0004 tiene S/ 181 348 de costo ejecutado y contrato en S/ 0.00. Sin cliente no hay a quién facturar, sin partidas el costo no se puede imputar, sin acta no corre el plazo. |
+| CU-34 · forzar con motivo auditado | **KELLY/MARIO** · patrón del pre-cierre contable | Mismo criterio que el forzado del cierre contable que ya existía: hay obras que arrancan con el acta pendiente de firma, el ERP no lo prohíbe pero lo deja escrito. Se reusó la mecánica que ella ya conoce. |
+| CU-35 · el panel desaparece | **DISEÑO** | Un aviso que sale siempre deja de leerse. Solo aparece cuando tiene algo que decir, y no se consulta en obras cerradas o liquidadas. |
+
+### Lo que viene de rondas anteriores y sí fue pedido
+
+| CU | Origen | Referencia |
+|---|---|---|
+| CU-4 · pago parcial con saldo a la vista | **KELLY** | "Proveedor con diez facturas, se paga la número diez y solo el 50 por ciento, y el reporte muestra la diferencia pendiente" · `PREGUNTAS-CIERRE-ALCANCE.md` §F |
+| CU-16 · un pago dice qué cancela | **KELLY** | Lo mismo: la aplicación del pago a los documentos es lo que hace que el saldo del proveedor signifique algo |
+| CU-7 · N° de operación sin duplicar | **KELLY** | "Es la llave con la que Kelly cuadra el libro caja" · `PREGUNTAS-CIERRE-ALCANCE.md` §G |
+| CU-1 · egreso sin voucher no se registra | **NORMA + KELLY** | Sustento del gasto para el crédito fiscal; ella pidió que el comprobante no sea opcional |
+
+### Un conflicto que hay que resolver antes de mostrárselo
+
+`PREGUNTAS-CIERRE-ALCANCE.md` §H.1 sigue **sin responder** y está marcado como bloqueante:
+
+> Kelly fue explícita en que quiere registrar el resultado de su Excel, no que el sistema
+> recalcule. **H.1 ¿Confirmamos que la planilla obrera se calcula fuera y el ERP solo la captura?**
+
+Los CU-25 a CU-28 hacen lo contrario: el ERP **calcula** la renta de 5.ª del obrero. La defensa es
+razonable —si el número se teclea, se tecleó cero y se dejó de retener a gente que debía— y el
+override está: si ella escribe un monto, manda ella. Pero el default cambió, y eso es exactamente
+lo que la pregunta H.1 pedía cerrar antes de tocar.
+
+Dos caminos para la sesión, y conviene elegir uno antes y no improvisarlo delante de ella:
+
+1. **Presentarlo como propuesta**, no como hecho: "esto es lo que la norma pide, el sistema lo
+   calcula y usted lo pisa cuando no coincida con su Excel". Enseñar el CU-24 junto al CU-25 para
+   que vea que su criterio sigue mandando.
+2. **Invertir el default** si ella reafirma su posición: el ERP propone el número pero no lo aplica
+   hasta que ella lo acepte. Es un flag más, no un motor nuevo.
+
+Lo que no recomiendo es presentarlo como si lo hubiera pedido.
