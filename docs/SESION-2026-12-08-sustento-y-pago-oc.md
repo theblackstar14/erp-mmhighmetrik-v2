@@ -1209,3 +1209,81 @@ Tres cosas de esa serie que conviene saber antes de mostrarla:
   migraciones nuevas: todo usó columnas y tablas que ya existían.
 - **`param_legal_oficina` no tiene fila para 2027**, así que cualquier periodo de 2027 cae a la UIT
   de 5 350.
+
+---
+
+## 19 · APU ↔ partidas · cómo se conecta la mano de obra
+
+Resumen de lo que falta para que el costo de mano de obra llegue a la partida, y con qué fórmula.
+**Nada de esto está implementado**: espera las tres decisiones del final.
+
+### El hueco
+
+Hoy una partida conoce su costo real por las facturas que se le imputan (compras con `partidaId`,
+obligatorio desde esta ronda en los costos directos de obra). La planilla, en cambio, cae en una
+bolsa aparte: el tab de partidas la muestra como `noAsignado.manoObra`. En una obra de
+construcción civil la mano de obra es el 30-40 % del costo directo, así que mientras no entre, el
+"costo real por partida" es una media verdad y el margen por partida no se puede defender.
+
+### Qué aporta el APU
+
+El análisis de precios unitarios de cada partida trae lo que falta: **cuánto vale la mano de obra
+de una unidad**. De su cuadrilla y su rendimiento sale:
+
+```
+costo MO unitario = Σ (nº de obreros de cada categoría × costo diario de esa categoría)
+                    ───────────────────────────────────────────────────────────────────
+                                        rendimiento diario de la cuadrilla
+```
+
+El costo diario por categoría **no es el jornal pelado**: es el jornal más BUC, dominical,
+compensación vacacional, gratificación y leyes sociales — justo lo que el motor CAPECO ya calcula
+por obrero. Conviene tomarlo del motor y no del APU, porque el APU trae los jornales del
+presupuesto y el motor los de la planilla real.
+
+### La fórmula del reparto
+
+Dos pasos. Primero, cuánta mano de obra "ganó" cada partida en el período, que es valor ganado
+puro:
+
+```
+MO ganada (partida) = metrado ejecutado del período × costo MO unitario del APU
+```
+
+Segundo, se reparte la planilla realmente pagada en proporción a eso:
+
+```
+                                              MO ganada (partida)
+costo MO real (partida) = planilla del período × ───────────────────────
+                                              Σ MO ganada (todas)
+```
+
+**El residuo es lo interesante**, y es gratis una vez hecho el reparto:
+
+```
+variación de productividad = Σ MO ganada − planilla del período
+```
+
+Positivo, la cuadrilla rindió por encima del APU; negativo, se gastó más mano de obra de la que el
+presupuesto reconoce. Hoy ese número no existe en ningún lado y es el que dice si la obra se está
+yendo de las manos por rendimiento, que es distinto de írsele por precios.
+
+### Por qué prorratear y no imputar directo
+
+Lo natural sería que cada obrero marcara en qué partida trabajó cada día. No es realista en obra:
+una cuadrilla toca tres partidas el mismo día. El reparto por valor ganado llega al mismo lugar
+sin pedirle a nadie que lleve un parte por partida, y se apoya en un dato que ya se registra —el
+metrado del período— en vez de uno nuevo.
+
+### Lo que falta antes de implementarlo
+
+Tres decisiones (son las mismas de la sección 12) y un insumo:
+
+1. ¿El reparto se ancla al **avance físico** o al **metrado valorizado**? Hoy solo existe el
+   valorizado, y lo que la supervisión aprueba no siempre es lo que se ejecutó.
+2. **Mes sin valorización**, que pasa seguido: ¿la planilla de ese mes se acumula y se reparte
+   cuando llega la siguiente, o se reparte por avance estimado?
+3. **Metrado recortado por la supervisión**: si se ejecutó más de lo aprobado, ¿se reparte por lo
+   ejecutado o por lo reconocido? Lo primero refleja el costo, lo segundo cuadra con la facturación.
+4. Insumo: los APU que hay son de CASA HACIENDA SAN JUAN GRANDE. Para que esto sirva donde está la
+   planilla cargada hace falta **el APU de PG0001 o el presupuesto de PG0008**.

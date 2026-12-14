@@ -53,3 +53,6 @@ apps/backend/scripts/cpe/fixtures/mmh/
 
 # Respaldos de base de datos · nunca al repo
 _backups/
+
+# Credenciales en claro · nunca al repo
+docs/ENTREGA-2026-10-13-y-datos-pendientes.md
