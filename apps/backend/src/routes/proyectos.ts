@@ -380,6 +380,10 @@ router.post('/', async (req, res) => {
       pctFielCumplimiento: data.pctFielCumplimiento?.toString(),
       pctPenalidadDia: data.pctPenalidadDia?.toString(),
       pctPenalidadTope: data.pctPenalidadTope?.toString(),
+      // Decimales nuevos: la columna es numeric, drizzle los quiere como string.
+      pctRetencion: data.pctRetencion?.toString(),
+      pctAdelantoAvance: data.pctAdelantoAvance?.toString(),
+      factorFPenalidad: data.factorFPenalidad?.toString(),
       managerId: req.user!.id,
     })
     .returning();
@@ -844,12 +848,123 @@ router.post('/:id/rebuild-rollup', async (req, res) => {
   }
 });
 
+// ─── Gate · obra lista para ejecutar ─────────────────────────
+// FUENTE ÚNICA: la usan GET /:id/listo-check y el PATCH que mueve el status a
+// 'ejecucion'. No pueden divergir, igual que el preclose-check de contabilidad.
+//
+// Bloqueo = sin esto la obra no debería arrancar, porque algo del ERP va a mentir
+// después (costos sin partidas, cobranza sin cliente, garantía sin respaldo).
+// Advertencia = conviene tenerlo, pero se puede arrancar y completarlo.
+export type ChequeoObra = { tipo: string; detalle: string };
+
+export async function obraListaCheck(proyectoId: string): Promise<{
+  ok: boolean;
+  bloqueos: ChequeoObra[];
+  advertencias: ChequeoObra[];
+}> {
+  const [p] = await db.select().from(schema.proyectos).where(eq(schema.proyectos.id, proyectoId)).limit(1);
+  if (!p) return { ok: false, bloqueos: [{ tipo: 'proyecto', detalle: 'La obra no existe' }], advertencias: [] };
+
+  const [cliente] = p.clienteId
+    ? await db.select().from(schema.clientes).where(eq(schema.clientes.id, p.clienteId)).limit(1)
+    : [undefined];
+  const [{ n: nPartidas } = { n: 0 }] = await db
+    .select({ n: sql<number>`count(*)::int` })
+    .from(schema.partidas)
+    .where(eq(schema.partidas.proyectoId, proyectoId));
+  const garantias = await db.select().from(schema.garantias).where(eq(schema.garantias.proyectoId, proyectoId));
+  const hitos = await db.select().from(schema.hitosObra).where(eq(schema.hitosObra.proyectoId, proyectoId));
+  const obreros = await db
+    .select({ nombre: schema.empleados.nombre, sctr: schema.empleados.sctrVigencia })
+    .from(schema.empleados)
+    .where(and(eq(schema.empleados.proyectoId, proyectoId), eq(schema.empleados.activo, true)));
+
+  const hoy = new Date().toISOString().slice(0, 10);
+  const arranque = hitos.find((h) => h.tipo === 'entrega_terreno' || h.tipo === 'inicio_plazo');
+  const fiel = garantias.find((g) => g.tipo === 'fiel_cumplimiento' && g.estado === 'vigente');
+  const sinSctr = obreros.filter((o) => !o.sctr || String(o.sctr) < hoy);
+
+  const bloqueos: ChequeoObra[] = [
+    { si: !p.clienteId, tipo: 'clienteFaltante', detalle: 'La obra no tiene cliente asignado: no hay a quién facturarle' },
+    { si: !!p.clienteId && !cliente?.ruc, tipo: 'clienteSinRuc', detalle: `El cliente ${cliente?.razonSocial ?? ''} no tiene RUC: la factura no se puede emitir` },
+    { si: !p.numeroContrato, tipo: 'sinNumeroContrato', detalle: 'Falta el número de contrato' },
+    { si: !p.fechaFirmaContrato, tipo: 'sinFirmaContrato', detalle: 'Falta la fecha de firma del contrato' },
+    { si: !p.fechaActaInicio && !arranque, tipo: 'sinActaInicio', detalle: 'Falta el acta de inicio o el hito de entrega de terreno: sin eso no corre el plazo' },
+    { si: nPartidas === 0, tipo: 'sinPartidas', detalle: 'La obra no tiene partidas cargadas: los costos no se pueden imputar ni valorizar' },
+    { si: Number(p.montoContractual ?? 0) <= 0, tipo: 'sinMontoContractual', detalle: 'El monto contractual está en cero' },
+    { si: !p.responsableUserId, tipo: 'sinResponsable', detalle: 'La obra no tiene residente ni responsable asignado' },
+    { si: Number(p.pctFielCumplimiento ?? 0) > 0 && !fiel, tipo: 'sinCartaFianza', detalle: `El contrato exige ${(Number(p.pctFielCumplimiento) * 100).toFixed(0)} % de fiel cumplimiento y no hay carta fianza vigente registrada` },
+  ].filter((b) => b.si).map(({ si: _si, ...b }) => b);
+
+  const advertencias: ChequeoObra[] = [
+    { si: !p.fechaInicio || !p.fechaFin, tipo: 'sinPlazo', detalle: 'Faltan las fechas de inicio o fin de obra' },
+    { si: !p.diasPlazo, tipo: 'sinDiasPlazo', detalle: 'No está cargado el plazo en días: sin él no se calcula la penalidad por mora' },
+    { si: p.pctRetencion == null, tipo: 'sinRetencion', detalle: 'No está definido el % de retención de garantía' },
+    { si: !p.formulaPolinomica, tipo: 'sinFormulaPolinomica', detalle: 'Sin fórmula polinómica no hay reajuste en las valorizaciones' },
+    { si: !!fiel && !fiel.vigenciaHasta, tipo: 'fianzaSinVigencia', detalle: 'La carta fianza de fiel cumplimiento no tiene fecha de vencimiento: nadie avisará cuando toque renovarla' },
+    { si: !!fiel && !!fiel.vigenciaHasta && String(fiel.vigenciaHasta) < hoy, tipo: 'fianzaVencida', detalle: `La carta fianza de fiel cumplimiento venció el ${fiel?.vigenciaHasta}` },
+    { si: obreros.length > 0 && sinSctr.length > 0, tipo: 'obrerosSinSctr', detalle: `${sinSctr.length} de ${obreros.length} obrero(s) de la obra sin SCTR vigente: ${sinSctr.slice(0, 4).map((o) => o.nombre).join(', ')}${sinSctr.length > 4 ? '…' : ''}` },
+    { si: !p.nasFolder, tipo: 'sinCarpetaNas', detalle: 'La carpeta de la obra en el NAS no está inicializada: los documentos no tienen dónde ir' },
+  ].filter((a) => a.si).map(({ si: _si, ...a }) => a);
+
+  return { ok: bloqueos.length === 0, bloqueos, advertencias };
+}
+
+// GET /api/proyectos/:id/listo-check · qué falta para que la obra pase a ejecución
+router.get('/:id/listo-check', async (req, res) => {
+  res.json(await obraListaCheck(req.params.id!));
+});
+
 // PATCH /api/proyectos/:id
 router.patch('/:id', async (req, res) => {
-  const parse = proyectoCreateSchema.partial().safeParse(req.body);
+  // `force` y `motivo` gobiernan el gate de ejecución, no son columnas: salen del
+  // body antes de validar para que el schema pueda seguir siendo strict.
+  const { force: forceRaw, motivo: motivoRaw, ...campos } = (req.body ?? {}) as Record<string, unknown>;
+  // strict: un campo que no esté en el schema devuelve 400 en vez de desaparecer.
+  // Así fue como el wizard estuvo mandando el número de contrato a la nada.
+  const parse = proyectoCreateSchema.partial().strict().safeParse(campos);
   if (!parse.success) {
     return res.status(400).json({ error: parse.error.flatten() });
   }
+
+  // Gate · pasar a ejecución exige que la obra esté lista. Misma mecánica que el
+  // pre-cierre contable: se puede forzar, pero con motivo y queda auditado.
+  if (parse.data.status === 'ejecucion') {
+    const [actual] = await db
+      .select({ status: schema.proyectos.status })
+      .from(schema.proyectos)
+      .where(eq(schema.proyectos.id, req.params.id))
+      .limit(1);
+    if (!actual) return res.status(404).json({ error: 'Proyecto no encontrado' });
+    if (actual.status !== 'ejecucion') {
+      const chequeo = await obraListaCheck(req.params.id!);
+      if (chequeo.bloqueos.length) {
+        const force = forceRaw === true || forceRaw === 'true';
+        const motivo = String(motivoRaw ?? '').trim();
+        if (!force) {
+          return res.status(400).json({
+            error: 'La obra no está lista para ejecutar · resuelve lo que falta o fuerza el cambio con un motivo',
+            bloqueos: chequeo.bloqueos,
+            advertencias: chequeo.advertencias,
+          });
+        }
+        if (!motivo) {
+          return res.status(400).json({
+            error: 'Forzar el paso a ejecución con bloqueos exige "motivo" (queda auditado)',
+            bloqueos: chequeo.bloqueos,
+          });
+        }
+        await audit(req, {
+          action: 'force_ejecucion',
+          entityType: 'proyecto',
+          entityId: req.params.id!,
+          before: { status: actual.status },
+          after: { motivo, bloqueos: chequeo.bloqueos },
+        });
+      }
+    }
+  }
+
   const [proyecto] = await db
     .update(schema.proyectos)
     .set({ ...(parse.data as Record<string, unknown>), updatedAt: new Date() })
@@ -1915,10 +2030,20 @@ router.get('/:id/pnl', async (req, res) => {
 // ─── Partidas-costos · ejecutado (valos) + comprometido (OC) + OCs vinculadas por partida ───
 type OcPartidaRef = { id: string; numero: string; proveedor: string; concepto: string; estado: string; monto: number };
 
+/** Mano de obra directa de planilla de la obra · el costo vive en el asiento, no en gastos. */
+async function manoObraDeObra(proyectoId: string): Promise<number> {
+  const [mo] = await db.select({ v: sql<number>`coalesce(sum(${schema.planillaDetalle.montoCostoTotal}),0)::float8` })
+    .from(schema.planillaDetalle)
+    .innerJoin(schema.planillaSemanas, eq(schema.planillaDetalle.semanaId, schema.planillaSemanas.id))
+    .where(eq(schema.planillaSemanas.proyectoId, proyectoId));
+  return Number(mo?.v ?? 0);
+}
+
 async function partidasCostosData(proyectoId: string): Promise<{
-  costos: Record<string, { ejecutado: number; comprometido: number }>;
+  costos: Record<string, { ejecutado: number; comprometido: number; costoReal: number }>;
   ocsPorPartida: Record<string, OcPartidaRef[]>;
   sinPartida: OcPartidaRef[];
+  noAsignado: { gastosSinPartida: number; manoObra: number; total: number; costoObra: number; pctAsignado: number };
 }> {
   // 2 cadenas independientes (valos→vparts · ocs→líneas) en paralelo
   const [vparts, { ocs, lineas }] = await Promise.all([
@@ -1970,10 +2095,47 @@ async function partidasCostosData(proyectoId: string): Promise<{
     porPartidaOc.set(key, inner);
   }
 
-  const partidaIds = new Set([...ejecutado.keys(), ...comprometido.keys()]);
-  const costos: Record<string, { ejecutado: number; comprometido: number }> = {};
+  // ── COSTO REAL por partida · lo que de verdad costó, de las líneas de compra etiquetadas ──
+  // Hasta ahora "ejecutado" era lo VALORIZADO (lo que se le cobró al cliente) y lo único que venía
+  // del lado del gasto era el compromiso de las OC. El costo nunca llegaba a la partida: el campo
+  // gasto_lineas.partida_id se escribía y no lo leía nadie.
+  const gastosObra = await db.select({ id: schema.gastos.id, subtotal: schema.gastos.subtotal })
+    .from(schema.gastos).where(eq(schema.gastos.proyectoId, proyectoId));
+  const gastoIds = gastosObra.map((g) => g.id);
+  const lineasGasto = gastoIds.length
+    ? await db.select({ gastoId: schema.gastoLineas.gastoId, partidaId: schema.gastoLineas.partidaId, valorVenta: schema.gastoLineas.valorVenta })
+      .from(schema.gastoLineas).where(inArray(schema.gastoLineas.gastoId, gastoIds))
+    : [];
+  const costoReal = new Map<string, number>();
+  const asignadoPorGasto = new Map<string, number>();
+  for (const l of lineasGasto) {
+    const monto = Number(l.valorVenta ?? 0);
+    if (!l.partidaId) continue;
+    costoReal.set(l.partidaId, (costoReal.get(l.partidaId) ?? 0) + monto);
+    asignadoPorGasto.set(l.gastoId, (asignadoPorGasto.get(l.gastoId) ?? 0) + monto);
+  }
+  // Honestidad del número: lo que NO llegó a ninguna partida. Sin esto, el costo por partida
+  // siempre suma menos que el costo de la obra y nadie entiende por qué.
+  const costoGastos = gastosObra.reduce((s2, g) => s2 + Number(g.subtotal ?? 0), 0);
+  const asignado = [...costoReal.values()].reduce((s2, v) => s2 + v, 0);
+  const manoObra = await manoObraDeObra(proyectoId); // planilla: no la etiqueta ninguna factura
+  const costoObra = costoGastos + manoObra;
+  const noAsignado = {
+    gastosSinPartida: +(costoGastos - asignado).toFixed(2),
+    manoObra: +manoObra.toFixed(2),
+    total: +(costoObra - asignado).toFixed(2),
+    costoObra: +costoObra.toFixed(2),
+    pctAsignado: costoObra > 0 ? +((asignado / costoObra) * 100).toFixed(1) : 0,
+  };
+
+  const partidaIds = new Set([...ejecutado.keys(), ...comprometido.keys(), ...costoReal.keys()]);
+  const costos: Record<string, { ejecutado: number; comprometido: number; costoReal: number }> = {};
   for (const pid of partidaIds) {
-    costos[pid] = { ejecutado: +(ejecutado.get(pid) ?? 0).toFixed(2), comprometido: +(comprometido.get(pid) ?? 0).toFixed(2) };
+    costos[pid] = {
+      ejecutado: +(ejecutado.get(pid) ?? 0).toFixed(2),
+      comprometido: +(comprometido.get(pid) ?? 0).toFixed(2),
+      costoReal: +(costoReal.get(pid) ?? 0).toFixed(2),
+    };
   }
 
   const toRefs = (inner: Map<string, number>): OcPartidaRef[] =>
@@ -1989,7 +2151,7 @@ async function partidasCostosData(proyectoId: string): Promise<{
     if (key === '') sinPartida = toRefs(inner);
     else ocsPorPartida[key] = toRefs(inner);
   }
-  return { costos, ocsPorPartida, sinPartida };
+  return { costos, ocsPorPartida, sinPartida, noAsignado };
 }
 
 // GET /api/proyectos/:id/partidas-costos · para control de costos en PartidasTab

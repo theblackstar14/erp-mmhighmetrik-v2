@@ -50,3 +50,6 @@ coverage/
 
 # XML reales de clientes (fixtures locales, nunca al repo)
 apps/backend/scripts/cpe/fixtures/mmh/
+
+# Respaldos de base de datos · nunca al repo
+_backups/

@@ -7,7 +7,7 @@ import { OcPdfPreview } from '@/components/logistica/OcPdfPreview.js';
 import { type OcPartidaRef, type Partida, api } from '@/lib/api.js';
 import { cn, fmtPEN, partidaPrecioUnitario, partidaPresupuesto } from '@/lib/utils.js';
 
-type RollupVal = { realCost: number; pctAvance: number; fromVal: boolean; comprometido: number };
+type RollupVal = { realCost: number; pctAvance: number; fromVal: boolean; comprometido: number; costo: number };
 
 export function PartidasTab({ proyectoId }: { proyectoId: string }) {
   const qc = useQueryClient();
@@ -36,6 +36,7 @@ export function PartidasTab({ proyectoId }: { proyectoId: string }) {
   );
   const avances = avancesQ.data?.avances ?? {};
   const costos = costosQ.data?.costos ?? {};
+  const noAsignado = costosQ.data?.noAsignado;
 
   const getBudget = partidaPresupuesto;
   const getPU = partidaPrecioUnitario;
@@ -114,6 +115,7 @@ export function PartidasTab({ proyectoId }: { proyectoId: string }) {
   const totalRealEfectivo = totalReal > 0 ? totalReal : partidas.filter((p) => p.nivel === 1).reduce((s, p) => s + (avances[p.codigo]?.realCost ?? 0), 0);
   const pctAvanceGlobal = totalCD > 0 ? (totalRealEfectivo / totalCD) * 100 : 0;
   const totalComprometido = Object.values(costos).reduce((s, c) => s + c.comprometido, 0);
+  const totalCostoReal = Object.values(costos).reduce((s, c) => s + (c.costoReal ?? 0), 0);
 
   // ─── Rollup · ejecutado (valos) + comprometido (OC), parents = suma hojas ───
   const rollup = useMemo(() => {
@@ -122,11 +124,12 @@ export function PartidasTab({ proyectoId }: { proyectoId: string }) {
     for (const p of partidas) {
       const has = childrenOf.has(p.codigo);
       const comp = costos[p.id]?.comprometido ?? 0;
+      const cost = costos[p.id]?.costoReal ?? 0;
       if (!has && p.valorizado) {
-        result.set(p.codigo, { realCost: Number(p.valorizado.montoAcumulado), pctAvance: Number(p.valorizado.pctAvanceReal), fromVal: true, comprometido: comp });
+        result.set(p.codigo, { realCost: Number(p.valorizado.montoAcumulado), pctAvance: Number(p.valorizado.pctAvanceReal), fromVal: true, comprometido: comp, costo: cost });
       } else if (!has) {
         const a = avances[p.codigo];
-        result.set(p.codigo, { realCost: a?.realCost ?? 0, pctAvance: a?.avancePct ?? 0, fromVal: false, comprometido: comp });
+        result.set(p.codigo, { realCost: a?.realCost ?? 0, pctAvance: a?.avancePct ?? 0, fromVal: false, comprometido: comp, costo: cost });
       }
     }
     const byParent = childrenOf; // reusa el índice O(1)
@@ -136,17 +139,18 @@ export function PartidasTab({ proyectoId }: { proyectoId: string }) {
         if (result.has(p.codigo)) continue;
         const hijos = byParent.get(p.codigo) ?? [];
         if (hijos.length === 0) continue;
-        let sumReal = 0, sumBudget = 0, sumComp = 0, anyFromVal = false;
+        let sumReal = 0, sumBudget = 0, sumComp = 0, sumCosto = 0, anyFromVal = false;
         for (const h of hijos) {
           const r = result.get(h.codigo);
           sumReal += r?.realCost ?? 0;
           sumComp += r?.comprometido ?? 0;
+          sumCosto += r?.costo ?? 0;
           sumBudget += getBudget(h);
           if (r?.fromVal) anyFromVal = true;
         }
         const budget = getBudget(p);
         const denom = budget > 0 ? budget : sumBudget;
-        result.set(p.codigo, { realCost: sumReal, pctAvance: denom > 0 ? (sumReal / denom) * 100 : 0, fromVal: anyFromVal, comprometido: sumComp });
+        result.set(p.codigo, { realCost: sumReal, pctAvance: denom > 0 ? (sumReal / denom) * 100 : 0, fromVal: anyFromVal, comprometido: sumComp, costo: sumCosto });
       }
     }
     return result;
@@ -190,11 +194,28 @@ export function PartidasTab({ proyectoId }: { proyectoId: string }) {
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         <Stat lbl="Total Presupuesto" val={fmtPEN(totalCD)} sub={`${partidas.length} partidas · ${partidas.filter((p) => p.nivel === 1).length} grupos`} accent />
         <Stat lbl="Ejecutado (valos)" val={fmtPEN(totalRealEfectivo)} sub={`${pctAvanceGlobal.toFixed(1)}% del presupuesto`} accent />
+        <Stat lbl="Costo real asignado" val={fmtPEN(totalCostoReal)} sub={totalCostoReal > 0 ? `${((totalCostoReal / (totalCD || 1)) * 100).toFixed(1)}% del presupuesto` : 'ninguna compra etiquetada aún'} warn={totalCostoReal > totalCD && totalCD > 0} />
         <Stat lbl="Comprometido (OC)" val={fmtPEN(totalComprometido)} sub={totalComprometido > 0 ? `${((totalComprometido / (totalCD || 1)) * 100).toFixed(1)}% del presupuesto` : 'sin órdenes aún'} warn={totalComprometido > totalCD && totalCD > 0} />
-        <Stat lbl="Saldo presupuesto" val={fmtPEN(totalCD - totalComprometido)} sub="presupuesto − comprometido" />
       </div>
 
       {/* Tabla + panel */}
+      {/* El costo por partida solo vale si se sabe qué quedó fuera: sin esto, siempre suma de
+          menos y nadie entiende por qué. */}
+      {noAsignado && noAsignado.total > 0.5 && (
+        <div className={cn('rounded-md border p-3 text-[11.5px]',
+          noAsignado.pctAsignado < 50 ? 'border-amber-400/70 bg-amber-50/60 dark:bg-amber-950/20' : 'border-line bg-bg-elev')}>
+          <div className="font-semibold mb-0.5">
+            {noAsignado.pctAsignado.toFixed(1)}% del costo de la obra está asignado a partidas
+            <span className="font-normal text-ink-3"> · {fmtPEN(totalCostoReal)} de {fmtPEN(noAsignado.costoObra)}</span>
+          </div>
+          <div className="text-ink-3">
+            Sin partida: <b className="font-mono">{fmtPEN(noAsignado.gastosSinPartida)}</b> en compras y gastos
+            {noAsignado.manoObra > 0 && <> · <b className="font-mono">{fmtPEN(noAsignado.manoObra)}</b> de planilla de obra (no la etiqueta ninguna factura)</>}.
+            {noAsignado.pctAsignado < 50 && <> Mientras esto no suba, la columna <b>Costo real</b> es solo una parte del costo.</>}
+          </div>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 lg:grid-cols-[1fr_320px] gap-4 items-start">
         <div className="rounded-md border border-line bg-bg-elev min-w-0">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
@@ -226,7 +247,8 @@ export function PartidasTab({ proyectoId }: { proyectoId: string }) {
                   <Th width="w-24">Código</Th>
                   <Th>Descripción</Th>
                   <Th align="right" width="w-28">Presup.</Th>
-                  <Th align="right" width="w-28">Ejecutado</Th>
+                  <Th align="right" width="w-28">Valorizado</Th>
+                  <Th align="right" width="w-28">Costo real</Th>
                   <Th align="right" width="w-28">Compromet.</Th>
                   <Th align="right" width="w-20">Desv.</Th>
                 </tr>
@@ -237,7 +259,7 @@ export function PartidasTab({ proyectoId }: { proyectoId: string }) {
                   const padTop = items.length ? items[0]!.start : 0;
                   const padBottom = items.length ? rowVirt.getTotalSize() - items[items.length - 1]!.end : 0;
                   return (<>
-                {padTop > 0 && <tr aria-hidden><td colSpan={6} style={{ height: padTop }} className="p-0" /></tr>}
+                {padTop > 0 && <tr aria-hidden><td colSpan={7} style={{ height: padTop }} className="p-0" /></tr>}
                 {items.map((vi) => {
                   const p = visiblePartidas[vi.index]!;
                   const has = hasChildren(p);
@@ -249,10 +271,13 @@ export function PartidasTab({ proyectoId }: { proyectoId: string }) {
                   const budget = getBudget(p);
                   const real = r?.realCost ?? 0;
                   const comp = r?.comprometido ?? 0;
+                  const costo = r?.costo ?? 0;
                   const fromVal = r?.fromVal ?? false;
-                  // Desviación · comprometido vs presupuesto (señal de sobrecosto)
-                  const desv = budget > 0 && comp > 0 ? ((comp - budget) / budget) * 100 : null;
+                  // Desviación · si ya hay costo real manda el costo; si no, el compromiso
+                  const contra = costo > 0 ? costo : comp;
+                  const desv = budget > 0 && contra > 0 ? ((contra - budget) / budget) * 100 : null;
                   const sobreComp = comp > budget && budget > 0;
+                  const sobreCosto = costo > budget && budget > 0;
                   const isSel = selected?.id === p.id;
 
                   return (
@@ -273,11 +298,13 @@ export function PartidasTab({ proyectoId }: { proyectoId: string }) {
                         <span className="text-[11.5px]">{p.nombre}</span>
                         {fromVal && p.valorizado?.ultimaValNumero != null && <span className="ml-2 text-[9.5px] text-primary font-medium">● Val N°{p.valorizado.ultimaValNumero}</span>}
                         {sobreComp && <span className="ml-2 inline-flex items-center gap-0.5 text-[9.5px] text-destructive font-medium"><AlertTriangle className="h-2.5 w-2.5" />sobre-comprometido</span>}
+                        {sobreCosto && <span className="ml-2 inline-flex items-center gap-0.5 text-[9.5px] text-destructive font-medium"><AlertTriangle className="h-2.5 w-2.5" />sobre-costo</span>}
                       </td>
                       <td className="px-3 py-1.5 text-right">
                         {budget > 0 ? <span className={cn('font-mono text-[11px] tabular-nums', p.nivel <= 2 ? 'font-bold' : 'font-medium text-ink-2')}>{fmtPEN(budget)}</span> : <span className="text-ink-4">—</span>}
                       </td>
                       <td className="px-3 py-1.5 text-right">{real > 0 ? <span className="font-mono text-[11px] tabular-nums font-semibold text-primary">{fmtPEN(real)}</span> : <span className="text-ink-4">—</span>}</td>
+                      <td className="px-3 py-1.5 text-right">{costo > 0 ? <span className={cn('font-mono text-[11px] tabular-nums font-semibold', sobreCosto ? 'text-destructive' : 'text-foreground')}>{fmtPEN(costo)}</span> : <span className="text-ink-4">—</span>}</td>
                       <td className="px-3 py-1.5 text-right">{comp > 0 ? <span className={cn('font-mono text-[11px] tabular-nums', sobreComp ? 'text-destructive font-semibold' : 'text-warn-ink')}>{fmtPEN(comp)}</span> : <span className="text-ink-4">—</span>}</td>
                       <td className="px-3 py-1.5 text-right">
                         {desv != null ? <span className={cn('chip', desv > 0 ? 'red' : 'green')}>{desv > 0 ? '+' : ''}{desv.toFixed(1)}%</span> : <span className="text-ink-4 text-[10px]">—</span>}
@@ -285,7 +312,7 @@ export function PartidasTab({ proyectoId }: { proyectoId: string }) {
                     </tr>
                   );
                 })}
-                {padBottom > 0 && <tr aria-hidden><td colSpan={6} style={{ height: padBottom }} className="p-0" /></tr>}
+                {padBottom > 0 && <tr aria-hidden><td colSpan={7} style={{ height: padBottom }} className="p-0" /></tr>}
                   </>);
                 })()}
               </tbody>

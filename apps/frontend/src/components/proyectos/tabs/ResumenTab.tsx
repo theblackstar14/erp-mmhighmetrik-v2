@@ -15,6 +15,12 @@ const AVATAR = ['#3B5BDB', '#2F7D5C', '#7C3AED', '#D1453B', '#B45309', '#0891B2'
 const ini = (s: string) => s.split(' ').slice(0, 2).map((x) => x[0]).join('').toUpperCase();
 
 export function ResumenTab({ proyecto }: { proyecto: Proyecto }) {
+  // El gate solo interesa antes de arrancar: una obra cerrada o liquidada ya no.
+  const listoQ = useQuery({
+    queryKey: ['listo-check', proyecto.id],
+    queryFn: () => api.proyectos.listoCheck(proyecto.id),
+    enabled: ['licitacion', 'adjudicado', 'ejecucion'].includes(proyecto.status ?? ''),
+  });
   const avancesQ = useQuery({
     queryKey: ['avances-proyecto', proyecto.id],
     queryFn: () => api.proyectos.getAvances(proyecto.id),
@@ -284,6 +290,34 @@ export function ResumenTab({ proyecto }: { proyecto: Proyecto }) {
           </div>
         </div>
       </div>
+
+      {/* Gate · qué falta para que la obra pueda pasar a ejecución */}
+      {listoQ.data && !(listoQ.data.ok && listoQ.data.advertencias.length === 0) && (
+        <div className={cn('rounded-md border', listoQ.data.ok ? 'border-amber-500/30 bg-amber-500/5' : 'border-rose-500/30 bg-rose-500/5')}>
+          <div className="flex items-center justify-between border-b border-line/60 px-4 py-2.5">
+            <h3 className="text-[13px] font-semibold">
+              {listoQ.data.ok ? 'Obra lista para ejecutar · con observaciones' : 'La obra todavía no está lista para ejecutar'}
+            </h3>
+            <span className={cn('chip', listoQ.data.ok ? 'amber' : 'red')}>
+              {listoQ.data.bloqueos.length > 0 ? `${listoQ.data.bloqueos.length} bloqueo${listoQ.data.bloqueos.length === 1 ? '' : 's'}` : `${listoQ.data.advertencias.length} obs.`}
+            </span>
+          </div>
+          <div className="p-3 space-y-1.5">
+            {listoQ.data.bloqueos.map((b) => (
+              <div key={b.tipo} className="flex items-start gap-1.5 text-[11.5px]">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-500" />
+                <span>{b.detalle}</span>
+              </div>
+            ))}
+            {listoQ.data.advertencias.map((a) => (
+              <div key={a.tipo} className="flex items-start gap-1.5 text-[11.5px] text-ink-3">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+                <span>{a.detalle}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Identificación + Estructura económica */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">

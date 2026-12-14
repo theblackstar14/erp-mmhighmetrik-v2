@@ -34,6 +34,9 @@ const DNI_YANGARI  = '73653370'; // ONP, sueldo 3100, 29 días/31-day month → 
 
 let testEmpleadoId: string | null = null;
 let testMesId: string | null = null;
+// Si la planilla del mes ya existía, es data del entorno (sembrada para los casos de
+// uso): el test la usa pero NO la borra al terminar. Solo limpia lo que él creó.
+let mesPreexistente = false;
 
 // ── Save originals so we can restore all anchor employees completely ──
 type EmpleadoOrig = {
@@ -42,6 +45,7 @@ type EmpleadoOrig = {
   sueldoBaseMensual: string | null;
   tipoPlanilla: string | null;
   activo: boolean | null;
+  fechaCese?: string | null;
 };
 let garciaOrig: EmpleadoOrig | null = null;
 let huertaOrig: EmpleadoOrig | null = null;
@@ -160,6 +164,7 @@ let yangariOrig: EmpleadoOrig | null = null;
       .from(schema.planillaOficinaMes)
       .where(and(eq(schema.planillaOficinaMes.empresaId, 1), eq(schema.planillaOficinaMes.mes, MES)))
       .limit(1);
+    mesPreexistente = !!existingMes;
     if (existingMes && existingMes.estado === 'cerrada') {
       const rReabrir = await post(`/api/oficina/planilla/${existingMes.id}/reabrir`, {});
       assert.equal(rReabrir.status, 200, `reabrir cerrada planilla status ${rReabrir.status}`);
@@ -320,6 +325,7 @@ let yangariOrig: EmpleadoOrig | null = null;
       sueldoBaseMensual: yangariRow.sueldoBaseMensual ?? null,
       tipoPlanilla: yangariRow.tipoPlanilla ?? null,
       activo: yangariRow.activo ?? null,
+      fechaCese: yangariRow.fechaCese ?? null,
     };
     await db.update(schema.empleados).set({
       sistemaPension: 'ONP',
@@ -492,6 +498,138 @@ let yangariOrig: EmpleadoOrig | null = null;
     assert.ok(bautistaAfterCalc.renta5taManual, `Bautista renta5taManual must remain true after recalcular, got ${bautistaAfterCalc.renta5taManual}`);
     console.log(`  ✓ B-5b. Override preserved: Bautista imptoRenta5ta=${bautistaRentaAfter} (manual=true) after recalcular`);
 
+    // ── B-6. El ledger de renta 5ta se escribe al CALCULAR, no solo al cerrar ──
+    // La planilla sigue en 'calculada' en este punto: si el ledger estuviera vacio,
+    // el mes siguiente arrancaria con retencionesPrevias = 0 y retendria de mas.
+    const ledger = await db
+      .select()
+      .from(schema.renta5taMes)
+      .where(eq(schema.renta5taMes.planillaMesId, testMesId!));
+    assert.ok(ledger.length > 0, 'B-6: el ledger renta5ta_mes debe tener filas despues de calcular (planilla aun no cerrada)');
+    assert.equal(ledger.length, dets3.length, `B-6: una fila de ledger por detalle; ledger=${ledger.length} detalle=${dets3.length}`);
+    const ledgerByEmp = new Map(ledger.map((l) => [l.empleadoId, l]));
+    for (const d of dets3) {
+      const l = ledgerByEmp.get(d.empleadoId);
+      assert.ok(l, `B-6: falta fila de ledger para empleado ${d.empleadoId}`);
+      assert.ok(
+        Math.abs(Number(l!.retencion) - Number(d.imptoRenta5ta)) <= 0.01,
+        `B-6: ledger.retencion=${l!.retencion} != detalle.imptoRenta5ta=${d.imptoRenta5ta}`,
+      );
+      assert.ok(
+        Math.abs(Number(l!.remunComputable) - Number(d.totalBruto)) <= 0.01,
+        `B-6: ledger.remunComputable=${l!.remunComputable} != detalle.totalBruto=${d.totalBruto}`,
+      );
+    }
+    const anio = Number(MES.slice(0, 4)), mesNro = Number(MES.slice(5, 7));
+    assert.ok(
+      ledger.every((l) => l.anio === anio && l.mesNumero === mesNro),
+      `B-6: todas las filas deben ser ${MES}`,
+    );
+    console.log(`  ✓ B-6. ledger renta5ta_mes: ${ledger.length} filas al calcular, cuadran con el detalle`);
+
+    // ── B-7. El PATCH del detalle arrastra el ledger ──
+    const bautistaLedgerDet = byDni3[DNI_BAUTISTA]!;
+    const rPatchLedger = await fetch(`${base}/api/oficina/planilla-detalle/${bautistaLedgerDet.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify({ imptoRenta5ta: 737 }),
+    });
+    assert.equal(rPatchLedger.status, 200, `B-7: PATCH debe responder 200, dio ${rPatchLedger.status}`);
+    const [ledgerBautista] = await db
+      .select()
+      .from(schema.renta5taMes)
+      .where(and(
+        eq(schema.renta5taMes.planillaMesId, testMesId!),
+        eq(schema.renta5taMes.empleadoId, bautistaLedgerDet.empleadoId),
+      ));
+    assert.ok(ledgerBautista, 'B-7: debe existir fila de ledger para Bautista');
+    assert.ok(
+      Math.abs(Number(ledgerBautista!.retencion) - 737) <= 0.01,
+      `B-7: el ledger debe seguir al PATCH; esperado 737, obtenido ${ledgerBautista!.retencion}`,
+    );
+    console.log(`  ✓ B-7. PATCH imptoRenta5ta=737 → ledger.retencion=${ledgerBautista!.retencion}`);
+
+    // ── B-8. Un bono tecleado por PATCH se grava en SU mes (art. 40 inc. e) ──
+    // Huerta sigue en automatico (nadie piso su renta 5ta). Su sueldo esta muy por
+    // debajo de las 7 UIT, asi que sin bono no retiene nada; un bono grande cruza el
+    // umbral y la retencion tiene que aparecer en este mes, no diluirse en los siguientes.
+    const huertaDet = byDni3[DNI_HUERTA]!;
+    assert.ok(huertaDet, 'B-8: Huerta detalle must exist');
+    assert.equal(huertaDet.renta5taManual, false, 'B-8: Huerta debe seguir en automatico');
+    const rentaHuertaAntes = Number(huertaDet.imptoRenta5ta);
+
+    const rBono = await fetch(`${base}/api/oficina/planilla-detalle/${huertaDet.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify({ bonificacion: 60000 }),
+    });
+    assert.equal(rBono.status, 200, `B-8: PATCH bonificacion debe responder 200, dio ${rBono.status}`);
+    const jBono = await rBono.json() as { detalle: { imptoRenta5ta: string; renta5taManual: boolean } };
+    const rentaHuertaDespues = Number(jBono.detalle.imptoRenta5ta);
+    assert.equal(jBono.detalle.renta5taManual, false, 'B-8: un PATCH de bonificacion NO debe marcar la renta como manual');
+    assert.ok(
+      rentaHuertaDespues > rentaHuertaAntes,
+      `B-8: el bono debe generar retencion en su mes; antes ${rentaHuertaAntes}, despues ${rentaHuertaDespues}`,
+    );
+    const [ledgerHuerta] = await db
+      .select()
+      .from(schema.renta5taMes)
+      .where(and(
+        eq(schema.renta5taMes.planillaMesId, testMesId!),
+        eq(schema.renta5taMes.empleadoId, huertaDet.empleadoId),
+      ));
+    assert.ok(
+      Math.abs(Number(ledgerHuerta!.retencion) - rentaHuertaDespues) <= 0.01,
+      `B-8: el ledger debe seguir al PATCH; ledger=${ledgerHuerta!.retencion} detalle=${rentaHuertaDespues}`,
+    );
+    console.log(`  ✓ B-8. bono 60000 → renta 5ta ${rentaHuertaAntes} → ${rentaHuertaDespues} (manual=false), ledger al dia`);
+
+    // ── B-9. Cese en el mes → ajuste final del art. 42 ──
+    // Yangari cesa el 2026-07-20, dentro del mes de la planilla. Al liquidar no se
+    // proyectan los meses que faltaban: el impuesto se calcula sobre lo percibido.
+    await db.update(schema.empleados)
+      .set({ fechaCese: `${MES}-20`, sueldoBaseMensual: '12850' })
+      .where(eq(schema.empleados.numDoc, DNI_YANGARI));
+    const rCese = await post(`/api/oficina/planilla/${testMesId}/calcular`, {});
+    assert.equal(rCese.status, 200, `B-9: recalcular con cese dio ${rCese.status}`);
+    const jCese = await rCese.json() as { advertencias?: string[] };
+    const avisoCese = (jCese.advertencias ?? []).find((a) => a.includes('AJUSTE FINAL'));
+    assert.ok(
+      avisoCese,
+      `B-9: debe avisar del ajuste final; advertencias=${JSON.stringify(jCese.advertencias ?? [])}`,
+    );
+    console.log(`  ✓ B-9. ${avisoCese}`);
+
+    // y la retención del mes del cesado sale del ajuste, no del divisor
+    const detsCese = await db
+      .select()
+      .from(schema.planillaOficinaDetalle)
+      .where(eq(schema.planillaOficinaDetalle.planillaMesId, testMesId!));
+    const yangariCese = detsCese.find((d) => d.dni === DNI_YANGARI);
+    assert.ok(yangariCese, 'B-9: Yangari debe seguir en la planilla del mes de su cese');
+    // Con sueldo 12850 y solo 7 meses percibidos no llega a las 7 UIT por proyección
+    // efectiva, así que la retención del ajuste puede ser 0: lo que importa es que el
+    // aviso exista y que el número no venga del procedimiento ordinario.
+    console.log(`  ✓ B-9b. Yangari (cesa ${MES}-20): renta 5ta del ajuste = ${yangariCese!.imptoRenta5ta}`);
+
+    // devolver a Yangari sin cese para no contaminar el resto
+    await db.update(schema.empleados)
+      .set({ fechaCese: null, sueldoBaseMensual: '3100' })
+      .where(eq(schema.empleados.numDoc, DNI_YANGARI));
+
+    // Devolver a Huerta a su estado: sin bono. OJO: B-9 recalculó el mes, y calcular
+    // borra y reinserta el detalle, así que el id de B-8 ya no existe. Hay que releer
+    // la fila actual o el PATCH se va contra un id muerto y el bono queda sembrado.
+    const huertaAhora = detsCese.find((d) => d.dni === DNI_HUERTA);
+    assert.ok(huertaAhora, 'B-8: Huerta debe seguir en la planilla para poder limpiarle el bono');
+    const rLimpia = await patch(`/api/oficina/planilla-detalle/${huertaAhora!.id}`, { bonificacion: 0 });
+    assert.equal(rLimpia.status, 200, `B-8: la limpieza del bono debe responder 200, dio ${rLimpia.status}`);
+    const [huertaLimpio] = await db
+      .select({ b: schema.planillaOficinaDetalle.bonificacion })
+      .from(schema.planillaOficinaDetalle)
+      .where(eq(schema.planillaOficinaDetalle.id, huertaAhora!.id));
+    assert.equal(Number(huertaLimpio?.b ?? -1), 0, `B-8: el bono de prueba debe quedar en 0, quedó ${huertaLimpio?.b}`);
+
     console.log('\n  planilla-flow VERDE\n');
   } catch (e: any) {
     failed = true;
@@ -499,7 +637,9 @@ let yangariOrig: EmpleadoOrig | null = null;
     if (e?.stack) console.error(e.stack);
   } finally {
     // ── Cleanup ──
-    if (testMesId) {
+    if (testMesId && mesPreexistente) {
+      console.log(`  limpieza: la planilla ${MES} ya existía antes del test · se deja como está`);
+    } else if (testMesId) {
       // Reopen if cerrada before deleting (cascade deletes planilla_oficina_detalle)
       const [mesRow] = await db.select().from(schema.planillaOficinaMes).where(eq(schema.planillaOficinaMes.id, testMesId)).limit(1).catch(() => []);
       if (mesRow?.estado === 'cerrada') {
@@ -560,6 +700,7 @@ let yangariOrig: EmpleadoOrig | null = null;
           sueldoBaseMensual: yangariOrig.sueldoBaseMensual,
           tipoPlanilla: yangariOrig.tipoPlanilla ?? 'obrero',
           activo: yangariOrig.activo ?? false,
+          fechaCese: yangariOrig.fechaCese ?? null,
         })
         .where(eq(schema.empleados.numDoc, DNI_YANGARI))
         .catch(() => {});

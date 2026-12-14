@@ -1,13 +1,48 @@
 import { db, schema } from '@erp/db';
-import { and, asc, desc, eq, gt, inArray, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, lt, ne, notInArray, sql } from 'drizzle-orm';
 import type { NextFunction, Request, Response } from 'express';
 import { Router } from 'express';
 import multer from 'multer';
 import { audit } from '../lib/audit.js';
+import { normalizarAfp } from '../lib/planillaCalc.js';
 import { calcularDetalleOficina } from '../lib/planillaOficinaCalc.js';
 import { calcularRta5ta } from '../lib/rta5taCalc.js';
 import { resolverParamLegal, cargarTasasAfp } from '../lib/paramLegalOficina.js';
 import { getYtd, upsertLedgerMes } from '../lib/renta5taYtd.js';
+
+/**
+ * Meses del año que el ledger de renta 5ta no conoce y que distorsionan el
+ * proyectado: huecos entre el primer mes registrado y el que se está calculando.
+ * Los meses anteriores al arranque del ERP no son hueco si hay baseline importado.
+ */
+async function huecosRenta5ta(anio: number, mesNumero: number): Promise<string[]> {
+  if (mesNumero <= 1) return [];
+  const registrados = await db
+    .selectDistinct({ m: schema.renta5taMes.mesNumero })
+    .from(schema.renta5taMes)
+    .where(and(eq(schema.renta5taMes.anio, anio), lt(schema.renta5taMes.mesNumero, mesNumero)));
+  const vistos = new Set(registrados.map((r) => r.m));
+  if (vistos.size === 0) {
+    const [base] = await db
+      .select({ id: schema.renta5taBaseline.id })
+      .from(schema.renta5taBaseline)
+      .where(eq(schema.renta5taBaseline.anio, anio))
+      .limit(1);
+    if (base) return [];
+    return [
+      `Renta 5ta: no hay planillas previas de ${anio} ni acumulado importado. ` +
+        'La retención del mes sale como si el año empezara aquí; carga el acumulado del año en Renta 5ta · baseline.',
+    ];
+  }
+  const desde = Math.min(...vistos);
+  const faltantes: number[] = [];
+  for (let m = desde; m < mesNumero; m++) if (!vistos.has(m)) faltantes.push(m);
+  if (!faltantes.length) return [];
+  return [
+    `Renta 5ta: sin planilla calculada para el mes ${faltantes.join(', ')} de ${anio}. ` +
+      'El acumulado y las retenciones previas quedan incompletos, así que la retención de este mes puede salir alta.',
+  ];
+}
 import { requireAuth } from '../middleware/auth.js';
 import { resolverEmpresa } from '../lib/permisos.js';
 import { cargarDerivarCtx, derivarClaseCore } from '../lib/clasificacion.js';
@@ -227,9 +262,8 @@ router.post('/planilla/:mesId/calcular', requireOficinaEdit, async (req, res) =>
   const param = await resolverParamLegal(mesRow.mes + '-01');
   const afps = await cargarTasasAfp();
 
-  // Normalization helper matching cargarTasasAfp key format (strip (F)/(M), trim, UPPERCASE)
-  const normAfpKey = (s: string | null | undefined) =>
-    (s ?? '').replace(/\s*\([FM]\)\s*$/i, '').trim().toUpperCase();
+  // Misma normalización que la planilla de obreros (strip (F)/(M), trim, UPPERCASE)
+  const normAfpKey = normalizarAfp;
 
   // Load existing detalle to preserve manual inputs
   const existingDetalle = await db
@@ -296,6 +330,7 @@ router.post('/planilla/:mesId/calcular', requireOficinaEdit, async (req, res) =>
 
   // Build new detalle rows
   const rows: (typeof schema.planillaOficinaDetalle.$inferInsert)[] = [];
+  const excesos: string[] = [];
   for (const emp of empleados) {
     const tipoSP = sistemaPensionToTipo(emp.sistemaPension);
     // Keep original sistemaPension (with suffix) for display on boleta; strip only for tasa lookup
@@ -354,6 +389,39 @@ router.post('/planilla/:mesId/calcular', requireOficinaEdit, async (req, res) =>
       ? Number(emp.fechaIngreso!.slice(5, 7))
       : 1;
 
+    // El motor de boleta corre dos veces: la primera sin renta 5ta, solo para saber
+    // cuánto suman las horas extra del mes (el motor las valoriza) y poder pasarle al
+    // calculo de renta 5ta las sumas extraordinarias. Es puro y barato.
+    const detInput = {
+      sueldoMensual,
+      sistemaPension: tipoSP,
+      afpComisionTipo: (emp.afpComisionTipo as 'flujo' | 'mixta' | 'saldo') ?? 'saldo',
+      modalidadFormativa: emp.modalidadFormativa ?? false,
+      asignacionFamiliar: emp.asignacionFamiliar ?? false,
+      cantHe25: manualInputs.cantHe25,
+      cantHe35: manualInputs.cantHe35,
+      dominical: manualInputs.dominical,
+      feriado: manualInputs.feriado,
+      gratificacion: manualInputs.gratificacion,
+      vacaciones: manualInputs.vacaciones,
+      comisiones: manualInputs.comisiones,
+      bonificacion: manualInputs.bonificacion,
+      retencionJudicial: manualInputs.retencionJudicial,
+      adelantoCuota,
+      otrosDescuentos: manualInputs.otrosDescuentos,
+      diasTrab: manualInputs.diasTrab,
+      diasMes,
+    };
+    const pre = calcularDetalleOficina({ ...detInput, imptoRenta5ta: 0 }, tasas);
+
+    // Sumas extraordinarias del mes: no son remuneración ordinaria, así que no se
+    // proyectan y su impuesto se retiene íntegro aquí (art. 40 inc. e).
+    // Fuera quedan el sueldo, la asignación familiar y las vacaciones (ordinarias) y
+    // la gratificación de julio/diciembre, que el motor de renta 5ta ya proyecta.
+    const extraordinarioMes =
+      pre.totalHe + manualInputs.dominical + manualInputs.feriado +
+      manualInputs.comisiones + manualInputs.bonificacion;
+
     // ── v2: YTD renta 5ta suggestion via getYtd ──
     const useManualRenta5ta = !!(prev && prev.renta5taManual);
     let imptoRenta5taFinal: number;
@@ -365,40 +433,43 @@ router.post('/planilla/:mesId/calcular', requireOficinaEdit, async (req, res) =>
       const ytd = await getYtd(emp.id, anioNum, mesNum);
       ytdAcumulado = ytd.acumuladoPercibido;
       ytdRetenciones = ytd.retencionesPrevias;
-      imptoRenta5taFinal = calcularRta5ta({
+      // Art. 42: si el vínculo termina en este mes, la retención es ajuste final.
+      const ceseEsteMes = !!emp.fechaCese && String(emp.fechaCese).slice(0, 7) === mesRow.mes;
+      const r5 = calcularRta5ta({
         sueldoMensual,
+        ajusteFinal: ceseEsteMes,
+        // La asignación familiar es permanente y afecta a renta de 5ta: debe
+        // proyectarse igual que el sueldo, no solo contar en los meses ya cerrados.
+        asigFamiliarMensual: (emp.asignacionFamiliar ?? false) ? param.rmv * param.pctAsigFamiliar : 0,
         mesNumero: mesNum,
         mesIngreso,
         acumuladoPercibidoAntes: ytd.acumuladoPercibido,
         retencionesPrevias: ytd.retencionesPrevias,
+        retencionesAcumuladas: ytd.retencionesAcumuladas,
+        extraordinarioMes,
         uit: param.uit,
-      }).retencionMes;
+      });
+      imptoRenta5taFinal = r5.retencionMes;
+      if (r5.ajusteFinal) {
+        excesos.push(
+          `Renta 5ta · ${emp.nombre}: cesa el ${String(emp.fechaCese).slice(0, 10)}, así que la retención de este mes ` +
+            `es el AJUSTE FINAL del art. 42: impuesto del año S/ ${r5.impuestoAnual.toFixed(2)} sobre lo efectivamente ` +
+            `percibido (S/ ${r5.proyeccionAnual.toFixed(2)}), sin proyectar los meses que faltaban.`,
+        );
+      }
+      if (r5.excesoRetenido > 0) {
+        excesos.push(
+          r5.ajusteFinal
+            ? `Renta 5ta · ${emp.nombre}: el ajuste final deja S/ ${r5.excesoRetenido.toFixed(2)} retenidos de más. ` +
+                'Al cesar ya no hay meses siguientes contra los que compensar: el art. 42 obliga a devolverlo. No se devuelve solo.'
+            : `Renta 5ta · ${emp.nombre}: se le retuvo S/ ${r5.excesoRetenido.toFixed(2)} de más frente al impuesto del año ` +
+                `(S/ ${r5.impuestoAnual.toFixed(2)}). El art. 42 del Reglamento manda devolverlo o compensarlo; ` +
+                'la retención del mes queda en 0 y el exceso NO se descuenta solo.',
+        );
+      }
     }
 
-    const calc = calcularDetalleOficina(
-      {
-        sueldoMensual,
-        sistemaPension: tipoSP,
-        afpComisionTipo: (emp.afpComisionTipo as 'flujo' | 'mixta' | 'saldo') ?? 'saldo',
-        modalidadFormativa: emp.modalidadFormativa ?? false,
-        asignacionFamiliar: emp.asignacionFamiliar ?? false,
-        cantHe25: manualInputs.cantHe25,
-        cantHe35: manualInputs.cantHe35,
-        dominical: manualInputs.dominical,
-        feriado: manualInputs.feriado,
-        gratificacion: manualInputs.gratificacion,
-        vacaciones: manualInputs.vacaciones,
-        comisiones: manualInputs.comisiones,
-        bonificacion: manualInputs.bonificacion,
-        imptoRenta5ta: imptoRenta5taFinal,
-        retencionJudicial: manualInputs.retencionJudicial,
-        adelantoCuota,
-        otrosDescuentos: manualInputs.otrosDescuentos,
-        diasTrab: manualInputs.diasTrab,
-        diasMes,
-      },
-      tasas,
-    );
+    const calc = calcularDetalleOficina({ ...detInput, imptoRenta5ta: imptoRenta5taFinal }, tasas);
 
     // Collect per-worker snapshot data
     porTrabajador[emp.id] = {
@@ -468,6 +539,35 @@ router.post('/planilla/:mesId/calcular', requireOficinaEdit, async (req, res) =>
 
   if (rows.length) await db.insert(schema.planillaOficinaDetalle).values(rows);
 
+  // ── Renta 5ta: el ledger se escribe YA al calcular, no solo al cerrar ──
+  // Si esperara al cierre, calcular junio con mayo sin cerrar daria
+  // retencionesPrevias = 0 y junio retendria de mas.
+  const mesIdStr = String(mesId);
+  for (const r of rows) {
+    await upsertLedgerMes({
+      empleadoId: r.empleadoId,
+      planillaMesId: mesIdStr,
+      anio: anioNum,
+      mesNumero: mesNum,
+      remunComputable: Number(r.totalBruto),
+      retencion: Number(r.imptoRenta5ta),
+    });
+  }
+
+  // Un empleado que salio de la planilla no puede dejar su fila vieja contando en el YTD.
+  if (rows.length) {
+    await db
+      .delete(schema.renta5taMes)
+      .where(and(
+        eq(schema.renta5taMes.planillaMesId, mesIdStr),
+        notInArray(schema.renta5taMes.empleadoId, rows.map((r) => r.empleadoId)),
+      ));
+  } else {
+    await db.delete(schema.renta5taMes).where(eq(schema.renta5taMes.planillaMesId, mesIdStr));
+  }
+
+  const advertencias = [...(await huecosRenta5ta(anioNum, mesNum)), ...excesos];
+
   // ── v2: calculoSnapshot (param + afps + porTrabajador) ──
   const calculoSnapshot = { param, afps, porTrabajador };
 
@@ -484,7 +584,7 @@ router.post('/planilla/:mesId/calcular', requireOficinaEdit, async (req, res) =>
     .where(eq(schema.planillaOficinaDetalle.planillaMesId, mesId!))
     .orderBy(asc(schema.planillaOficinaDetalle.boletaCorrelativo));
 
-  res.json({ mes: updatedMes, detalle });
+  res.json({ mes: updatedMes, detalle, advertencias });
 });
 
 // ─── PATCH /api/oficina/planilla-detalle/:id ─────────────────
@@ -557,9 +657,8 @@ router.patch('/planilla-detalle/:id', requireOficinaEdit, async (req, res) => {
     afp?: Record<string, { pctSeguro: number; pctComision: number }>;
   };
 
-  // Determine normalization helper (UPPERCASE key for v2 afps map)
-  const normAfpKeyPatch = (s: string | null | undefined) =>
-    (s ?? '').replace(/\s*\([FM]\)\s*$/i, '').trim().toUpperCase();
+  // Misma normalización que el resto de la planilla
+  const normAfpKeyPatch = normalizarAfp;
 
   let patchTasas: Parameters<typeof calcularDetalleOficina>[1];
   if (calcSnap.param) {
@@ -608,30 +707,54 @@ router.patch('/planilla-detalle/:id', requireOficinaEdit, async (req, res) => {
     (workerSnap?.afpComisionTipo as 'flujo' | 'mixta' | 'saldo') ?? 'saldo';
   const patchModalidadFormativa = workerSnap?.modalidadFormativa ?? (empRow?.tipoTrabajador === 'practicante');
 
-  const calc = calcularDetalleOficina(
-    {
+  const patchInput = {
+    sueldoMensual,
+    sistemaPension: tipoSP,
+    afpComisionTipo: patchAfpComisionTipo,
+    modalidadFormativa: patchModalidadFormativa,
+    asignacionFamiliar,
+    cantHe25,
+    cantHe35,
+    dominical,
+    feriado,
+    gratificacion,
+    vacaciones,
+    comisiones,
+    bonificacion,
+    retencionJudicial,
+    adelantoCuota,
+    otrosDescuentos,
+    diasTrab,
+    diasMes,
+  };
+  // Primera corrida sin renta 5ta: solo para valorizar las horas extra del mes.
+  const prePatch = calcularDetalleOficina({ ...patchInput, imptoRenta5ta: 0 }, patchTasas);
+
+  // Si la contadora manda imptoRenta5ta, toma el control; si no, la renta 5ta se
+  // recalcula, porque editar horas extra o un bono cambia el extraordinario del mes
+  // y con el la retencion (art. 40 inc. e).
+  const renta5taEsManual = b.imptoRenta5ta !== undefined ? true : !!detRow.renta5taManual;
+  let imptoRenta5taFinal = imptoRenta5ta;
+  if (!renta5taEsManual) {
+    const anioPatch = Number(mesRow.mes.slice(0, 4));
+    const mesNumPatch = Number(mesRow.mes.slice(5, 7));
+    const ytdPatch = await getYtd(detRow.empleadoId, anioPatch, mesNumPatch);
+    const anioIngreso = detRow.fechaIngreso ? Number(detRow.fechaIngreso.slice(0, 4)) : null;
+    imptoRenta5taFinal = calcularRta5ta({
       sueldoMensual,
-      sistemaPension: tipoSP,
-      afpComisionTipo: patchAfpComisionTipo,
-      modalidadFormativa: patchModalidadFormativa,
-      asignacionFamiliar,
-      cantHe25,
-      cantHe35,
-      dominical,
-      feriado,
-      gratificacion,
-      vacaciones,
-      comisiones,
-      bonificacion,
-      imptoRenta5ta,
-      retencionJudicial,
-      adelantoCuota,
-      otrosDescuentos,
-      diasTrab,
-      diasMes,
-    },
-    patchTasas,
-  );
+      ajusteFinal: !!detRow.fechaCese && String(detRow.fechaCese).slice(0, 7) === mesRow.mes,
+      asigFamiliarMensual: asignacionFamiliar ? patchTasas.rmv * patchTasas.pctAsigFamiliar : 0,
+      mesNumero: mesNumPatch,
+      mesIngreso: anioIngreso === anioPatch ? Number(detRow.fechaIngreso!.slice(5, 7)) : 1,
+      acumuladoPercibidoAntes: ytdPatch.acumuladoPercibido,
+      retencionesPrevias: ytdPatch.retencionesPrevias,
+      retencionesAcumuladas: ytdPatch.retencionesAcumuladas,
+      extraordinarioMes: prePatch.totalHe + dominical + feriado + comisiones + bonificacion,
+      uit: patchTasas.uit,
+    }).retencionMes;
+  }
+
+  const calc = calcularDetalleOficina({ ...patchInput, imptoRenta5ta: imptoRenta5taFinal }, patchTasas);
 
   // Determine cuentaContable update
   const newCuentaContable = b.cuentaContable !== undefined ? (b.cuentaContable as string | null) : detRow.cuentaContable;
@@ -640,8 +763,7 @@ router.patch('/planilla-detalle/:id', requireOficinaEdit, async (req, res) => {
       ? (b.cuentaContable ? 'USUARIO' : null)
       : detRow.cuentaContableOrigen;
 
-  // If imptoRenta5ta is provided in the PATCH body, Kelly is taking manual control
-  const setRenta5taManual = b.imptoRenta5ta !== undefined ? true : detRow.renta5taManual;
+  const setRenta5taManual = renta5taEsManual;
 
   const [updated] = await db
     .update(schema.planillaOficinaDetalle)
@@ -682,6 +804,17 @@ router.patch('/planilla-detalle/:id', requireOficinaEdit, async (req, res) => {
     })
     .where(eq(schema.planillaOficinaDetalle.id, id!))
     .returning();
+
+  // El ledger de renta 5ta tiene que seguir al detalle: si cambia el bruto o la
+  // retencion del mes, el YTD de los meses siguientes cambia con el.
+  await upsertLedgerMes({
+    empleadoId: detRow.empleadoId,
+    planillaMesId: detRow.planillaMesId,
+    anio: Number(mesRow.mes.slice(0, 4)),
+    mesNumero: Number(mesRow.mes.slice(5, 7)),
+    remunComputable: Number(updated!.totalBruto),
+    retencion: Number(updated!.imptoRenta5ta),
+  });
 
   res.json({ detalle: updated });
 });

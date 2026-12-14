@@ -76,6 +76,7 @@ export function PlanillaOficinaTab() {
   const [cerrarOpen, setCerrarOpen] = useState(false);
   const [asientoMsg, setAsientoMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [avisoMsg, setAvisoMsg] = useState<string[]>([]);
 
   const qKey = ['planilla-oficina', mes] as const;
 
@@ -94,7 +95,7 @@ export function PlanillaOficinaTab() {
 
   const calcularMut = useMutation({
     mutationFn: (id: string) => api.oficina.calcularPlanillaOficina(id),
-    onSuccess: () => { setErrMsg(null); invalidate(); },
+    onSuccess: (res) => { setErrMsg(null); setAvisoMsg(res.advertencias ?? []); invalidate(); },
     onError: (e: Error) => setErrMsg(e.message),
   });
 
@@ -194,6 +195,9 @@ export function PlanillaOficinaTab() {
       {/* Mensajes */}
       {asientoMsg && <div className="rounded-md border border-emerald-500/20 bg-emerald-500/10 px-3 py-2 text-[12px] text-emerald-600">{asientoMsg}</div>}
       {errMsg && <div className="rounded-md border border-rose-500/20 bg-rose-500/10 px-3 py-2 text-[12px] text-rose-600">{errMsg}</div>}
+      {avisoMsg.map((a) => (
+        <div key={a} className="rounded-md border border-amber-500/20 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-700">{a}</div>
+      ))}
       {isLoading && <div className="py-4 text-[12px] text-ink-4">Cargando…</div>}
 
       {/* Banda de KPIs */}

@@ -48,6 +48,16 @@ export type PlanillaInput = {
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
 
+/**
+ * Clave con la que se busca una AFP en `afp_tasas`.
+ * La ficha del empleado guarda el sexo pegado al nombre ('AFP Integra(M)') y la
+ * tabla de tasas no ('AFP Integra'). Sin limpiar el sufijo la búsqueda no encuentra
+ * nada y el obrero termina con tasa de ONP, que es más cara y no es la suya.
+ */
+export function normalizarAfp(s: string | null | undefined): string {
+  return (s ?? '').replace(/\s*\([FM]\)\s*$/i, '').trim().toUpperCase();
+}
+
 export function calcularPlanilla(p: PlanillaParams, cfg: ConfigGlobal, i: PlanillaInput) {
   const jornadaBasica = p.jornal * i.dias;
   // Jornada dominical CC = 1 jornal básico (descanso semanal remunerado) si completó la semana
@@ -97,7 +107,18 @@ export function calcularPlanilla(p: PlanillaParams, cfg: ConfigGlobal, i: Planil
   const sencico = cfg.pctSencico * totalIngreso; // base = remuneración total
   const costoTotal = totalIngreso + esSalud + sctrSalud + sctrPension + sencico;
 
+  // Base de renta de 5.ª del obrero: todo el ingreso menos lo que no es renta.
+  // Fuera: CTS (inafecta, art. 18 inc. c LIR) y movilidad (condición de trabajo).
+  // Dentro: básico, dominical, BUC, compensación vacacional, gratificación y su
+  // bonificación extraordinaria, horas extra, bonif. de altura/agua y escolaridad.
+  // Ojo: esta base NO es el `afecto` de ONP/AFP, que excluye gratificación y escolaridad.
+  const baseRenta5ta = totalIngreso - cts - movilidad;
+  // Las horas extra no son remuneración ordinaria: se gravan en su propia semana.
+  const baseRenta5taOrdinaria = baseRenta5ta - montoHorasExtra;
+
   return {
+    baseRenta5ta: r2(baseRenta5ta),
+    baseRenta5taOrdinaria: r2(baseRenta5taOrdinaria),
     montoJornada: r2(jornadaBasica),
     montoDominical: r2(dominical),
     montoBuc: r2(buc),
@@ -142,6 +163,12 @@ if (process.argv[1]?.replace(/\\/g, '/').endsWith('lib/planillaCalc.ts')) {
     ['conafovicer 2% basico+dominical', r.montoConafovicer, r2(0.02 * (534 + 89))],
     ['neto = ingreso - desc', r.netoPago, r2(r.totalIngreso - r.totalDescuentos)],
     ['costo > ingreso', r.montoCostoTotal > r.totalIngreso ? 1 : 0, 1],
+    // la clave de AFP tiene que ignorar el sufijo de sexo y el espaciado
+    ['afp (M)', normalizarAfp('AFP Integra(M)') === 'AFP INTEGRA' ? 1 : 0, 1],
+    ['afp (F) con espacio', normalizarAfp('AFP Profuturo (F)') === 'AFP PROFUTURO' ? 1 : 0, 1],
+    ['afp sin sufijo', normalizarAfp('AFP Prima') === 'AFP PRIMA' ? 1 : 0, 1],
+    ['afp nulo', normalizarAfp(null) === '' ? 1 : 0, 1],
+    ['no come parentesis que no son sexo', normalizarAfp('AFP Habitat (antigua)') === 'AFP HABITAT (ANTIGUA)' ? 1 : 0, 1],
   ] as const;
   let ok = true;
   for (const [name, got, want] of asserts) {

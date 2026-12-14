@@ -257,7 +257,12 @@ function TrabCard({ e, onEdit, onDelete }: { e: Empleado; onEdit: () => void; on
 
 function TrabForm({ proyectoId, empleado, onClose, onSaved }: { proyectoId: string; empleado: Empleado | null; onClose: () => void; onSaved: () => void }) {
   const afpQ = useQuery({ queryKey: ['afp'], queryFn: () => api.planilla.listAfp() });
-  const afps = ['S.N.P.', ...(afpQ.data?.tasas.map((t) => t.afp) ?? [])];
+  const afpsBase = ['S.N.P.', ...(afpQ.data?.tasas.map((t) => t.afp) ?? [])];
+  // Muchas fichas guardan el sufijo de sexo ('AFP Integra(M)') y la tabla de tasas no.
+  // Si el valor guardado no esta entre las opciones, el select cae al primero y muestra
+  // 'S.N.P.' a alguien que esta en AFP: hay que ofrecerlo tal como esta guardado.
+  const opcionesPension = (actual?: string | null) =>
+    actual && !afpsBase.includes(actual) ? [actual, ...afpsBase] : afpsBase;
   const [f, setF] = useState<EmpleadoInput>(
     empleado
       ? { nombre: empleado.nombre, numDoc: empleado.numDoc, categoria: empleado.categoria, sistemaPension: empleado.sistemaPension, aplicaMovilidad: empleado.aplicaMovilidad, bonifAltura: empleado.bonifAltura, bonifAgua: empleado.bonifAgua, numHijos: empleado.numHijos, fechaIngreso: empleado.fechaIngreso, sctrVigencia: empleado.sctrVigencia, zlinkPin: empleado.zlinkPin, tipoPlanilla: 'obrero', proyectoId }
@@ -276,7 +281,7 @@ function TrabForm({ proyectoId, empleado, onClose, onSaved }: { proyectoId: stri
           <Lbl span2 t="Nombre completo"><input className={cn(inputCls, 'w-full')} value={f.nombre} onChange={(e) => set({ nombre: e.target.value })} /></Lbl>
           <Lbl t="DNI"><input inputMode="numeric" maxLength={8} className={cn(inputCls, 'w-full', f.numDoc && f.numDoc.length !== 8 && 'border-rose-500')} value={f.numDoc ?? ''} onChange={(e) => set({ numDoc: e.target.value.replace(/\D/g, '').slice(0, 8) })} /></Lbl>
           <Lbl t="Categoría"><select className={cn(inputCls, 'w-full')} value={f.categoria ?? ''} onChange={(e) => set({ categoria: e.target.value })}>{CATS.map((c) => <option key={c}>{c}</option>)}</select></Lbl>
-          <Lbl t="Sistema pensión"><select className={cn(inputCls, 'w-full')} value={f.sistemaPension ?? ''} onChange={(e) => set({ sistemaPension: e.target.value })}>{afps.map((a) => <option key={a}>{a}</option>)}</select></Lbl>
+          <Lbl t="Sistema pensión"><select className={cn(inputCls, 'w-full')} value={f.sistemaPension ?? ''} onChange={(e) => set({ sistemaPension: e.target.value })}>{opcionesPension(f.sistemaPension).map((a) => <option key={a}>{a}</option>)}</select></Lbl>
           <Lbl t="N° hijos (escolar)"><input type="number" min={0} className={cn(inputCls, 'w-full')} value={f.numHijos ?? 0} onChange={(e) => set({ numHijos: Number(e.target.value) })} /></Lbl>
           <Lbl t="Fecha ingreso"><input type="date" className={cn(inputCls, 'w-full')} value={f.fechaIngreso ?? ''} onChange={(e) => set({ fechaIngreso: e.target.value })} /></Lbl>
           <Lbl t="SCTR vigencia hasta"><input type="date" className={cn(inputCls, 'w-full')} value={f.sctrVigencia ?? ''} onChange={(e) => set({ sctrVigencia: e.target.value })} /></Lbl>
@@ -441,7 +446,11 @@ function PlanillaView({ proyectoId, empleados, semanaId, setSemanaId }: { proyec
   }, [detalleQ.data, empleados, diasAsist]);
 
   const setL = (id: string, patch: Partial<LineaState>) => setLineas((p) => ({ ...p, [id]: { ...p[id]!, ...patch } }));
-  const calcular = useMutation({ mutationFn: () => api.planilla.calcular(semanaId!, Object.values(lineas).filter((l) => l.incluir).map(({ incluir, ...l }) => ({ ...l, cuentaContable: cuentaCosto }))), onSuccess: () => qc.invalidateQueries({ queryKey: ['planilla-detalle', semanaId] }) });
+  const [avisosCalculo, setAvisosCalculo] = useState<string[]>([]);
+  const calcular = useMutation({
+    mutationFn: () => api.planilla.calcular(semanaId!, Object.values(lineas).filter((l) => l.incluir).map(({ incluir, ...l }) => ({ ...l, cuentaContable: cuentaCosto }))),
+    onSuccess: (res) => { setAvisosCalculo(res.advertencias ?? []); qc.invalidateQueries({ queryKey: ['planilla-detalle', semanaId] }); },
+  });
   const totales = detalleQ.data?.totales;
   const detalle = detalleQ.data?.detalle ?? [];
 
@@ -464,6 +473,9 @@ function PlanillaView({ proyectoId, empleados, semanaId, setSemanaId }: { proyec
                 <button onClick={() => calcular.mutate()} disabled={calcular.isPending} className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md bg-primary text-primary-foreground text-[12px] font-medium disabled:opacity-50"><Calculator className="h-3.5 w-3.5" /> {calcular.isPending ? 'Calculando…' : 'Calcular planilla'}</button>
               </div>
             </div>
+            {avisosCalculo.map((a) => (
+              <div key={a} className="border-b border-line bg-amber-500/10 px-4 py-2 text-[11px] text-amber-700">{a}</div>
+            ))}
             {exportNote && <div className="border-b border-line px-4 py-2 text-[11px] text-ink-4">Export Telecrédito (transferencia masiva del banco) — en preparación. Generará por obrero: DNI + banco + N° de cuenta + neto a pagar.</div>}
             <div className="overflow-x-auto">
               <table className="w-full">

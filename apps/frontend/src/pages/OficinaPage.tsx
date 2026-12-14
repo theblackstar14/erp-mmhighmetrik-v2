@@ -447,7 +447,13 @@ function AdminForm({ onClose, onSaved }: { onClose: () => void; onSaved: () => v
           <Lbl t="Nombre" span2><input className={cn(inputCls, 'w-full')} value={f.nombre} onChange={(e) => set({ nombre: e.target.value })} /></Lbl>
           <Lbl t="DNI"><input inputMode="numeric" maxLength={8} className={cn(inputCls, 'w-full', f.numDoc && f.numDoc.length !== 8 && 'border-rose-500')} value={f.numDoc ?? ''} onChange={(e) => set({ numDoc: e.target.value.replace(/\D/g, '').slice(0, 8) })} /></Lbl>
           <Lbl t="Cargo"><input className={cn(inputCls, 'w-full')} value={f.cargo ?? ''} onChange={(e) => set({ cargo: e.target.value })} placeholder="Contador, Ingeniero…" /></Lbl>
-          <Lbl t="Sistema pensión"><select className={cn(inputCls, 'w-full')} value={f.sistemaPension ?? ''} onChange={(e) => set({ sistemaPension: e.target.value })}>{['S.N.P.', 'AFP Habitat', 'AFP Integra', 'AFP Prima', 'AFP Profuturo'].map((a) => <option key={a}>{a}</option>)}</select></Lbl>
+          <Lbl t="Sistema pensión"><select className={cn(inputCls, 'w-full')} value={f.sistemaPension ?? ''} onChange={(e) => set({ sistemaPension: e.target.value })}>{(() => {
+            // La ficha puede traer el sufijo de sexo ('AFP Integra(M)'), que no esta en
+            // esta lista; sin ofrecerlo, el select mostraria 'S.N.P.' a quien esta en AFP.
+            const base = ['S.N.P.', 'AFP Habitat', 'AFP Integra', 'AFP Prima', 'AFP Profuturo'];
+            const actual = f.sistemaPension;
+            return (actual && !base.includes(actual) ? [actual, ...base] : base).map((a) => <option key={a}>{a}</option>);
+          })()}</select></Lbl>
           <Lbl t="Fecha ingreso"><input type="date" className={cn(inputCls, 'w-full')} value={f.fechaIngreso ?? ''} onChange={(e) => set({ fechaIngreso: e.target.value })} /></Lbl>
           <Lbl t="Sueldo base S/"><input type="number" step="0.01" min="0" className={cn(inputCls, 'w-full')} value={f.sueldoBaseMensual ?? ''} onChange={(e) => set({ sueldoBaseMensual: e.target.value ? Number(e.target.value) : undefined })} placeholder="0.00" /></Lbl>
           {/* El lector de la oficina identifica por PIN; si no es el DNI, va acá y las marcaciones se enganchan. */}

@@ -2,7 +2,9 @@ import { db, schema } from '@erp/db';
 import { and, asc, desc, eq, isNull } from 'drizzle-orm';
 import { Router } from 'express';
 import { z } from 'zod';
-import { calcularPlanilla } from '../lib/planillaCalc.js';
+import { resolverParamLegal } from '../lib/paramLegalOficina.js';
+import { calcularPlanilla, normalizarAfp } from '../lib/planillaCalc.js';
+import { retencionSemanal, semanaDelAnio, ytdObrero } from '../lib/rta5taObrero.js';
 import { revincularPin } from '../lib/zlinkAsistencia.js';
 import { requireAuth } from '../middleware/auth.js';
 
@@ -296,6 +298,7 @@ const lineaSchema = z.object({
   horasExtra60: z.number().default(0),
   horasExtra100: z.number().default(0),
   escolaridad: z.number().default(0),
+  // Si viene > 0 manda como override manual; si viene 0 el motor la calcula.
   renta5ta: z.number().default(0),
   adelanto: z.number().default(0),
   sindical: z.number().default(0),
@@ -317,7 +320,7 @@ router.post('/planilla-semanas/:id/calcular', async (req, res) => {
     pctBonifAltura: Number(cfgRow!.pctBonifAltura), pctBonifAgua: Number(cfgRow!.pctBonifAgua), asignEscolarJornales: Number(cfgRow!.asignEscolarJornales),
   };
   const paramByCat = new Map(params.map((p) => [p.categoria, p]));
-  const tasaByAfp = new Map(tasas.map((t) => [t.afp, t]));
+  const tasaByAfp = new Map(tasas.map((t) => [normalizarAfp(t.afp), t]));
   const empById = new Map(empleadosAll.map((e) => [e.id, e]));
 
   // Regla de obra · la planilla de una obra solo acepta obreros asignados a esa obra
@@ -334,6 +337,18 @@ router.post('/planilla-semanas/:id/calcular', async (req, res) => {
     }
   }
 
+  // ── Renta 5ta · contexto del periodo de la semana ──
+  // La semana manda: el pago se pone a disposición cuando termina.
+  const finSemana = String(semanaRow.fechaFin).slice(0, 10);
+  const inicioSemana = String(semanaRow.fechaInicio).slice(0, 10);
+  const anioSemana = Number(finSemana.slice(0, 4));
+  const nroSemana = semanaDelAnio(finSemana);
+  const uitSemana = (await resolverParamLegal(`${finSemana.slice(0, 7)}-01`)).uit;
+  const advertencias: string[] = [];
+  // Los huecos se juntan en un solo aviso: con 50 obreros, uno por cabeza es ruido.
+  const sinSemanasPrevias: string[] = [];
+  const conSemanasFaltantes: string[] = [];
+
   // reemplazar detalle
   await db.delete(schema.planillaDetalle).where(eq(schema.planillaDetalle.semanaId, semanaId));
 
@@ -344,22 +359,81 @@ router.post('/planilla-semanas/:id/calcular', async (req, res) => {
     const param = paramByCat.get(emp.categoria ?? '');
     if (!param) continue;
     const esAfp = (emp.sistemaPension ?? '').toUpperCase().includes('AFP');
-    const tasa = esAfp ? tasaByAfp.get(emp.sistemaPension ?? '') : null;
-    const calc = calcularPlanilla(
-      {
-        jornal: Number(param.jornalBase), pctBuc: Number(param.pctBuc), pctDominical: Number(param.pctDominical),
-        pctCompVac: Number(param.pctCompVac), pctCts: Number(param.pctCts), pctGratif: Number(param.pctGratif),
-        pctHe60: Number(param.pctHe60), pctHe100: Number(param.pctHe100), movilidadDia: Number(param.movilidad ?? 0),
-      },
-      cfg,
-      {
-        dias: l.dias, jornadaDominical: l.jornadaDominical, horasExtra60: l.horasExtra60, horasExtra100: l.horasExtra100,
-        aplicaMovilidad: emp.aplicaMovilidad ?? false, bonifAltura: emp.bonifAltura ?? false, bonifAgua: emp.bonifAgua ?? false,
-        numHijos: emp.numHijos ?? 0, escolaridad: l.escolaridad,
-        esAfp, afp: tasa ? { aporte: Number(tasa.pctAporte), comision: Number(tasa.pctComision), seguro: Number(tasa.pctSeguro) } : null,
-        renta5ta: l.renta5ta, adelanto: l.adelanto, sindical: l.sindical,
-      },
-    );
+    // La ficha guarda 'AFP Integra(M)' y afp_tasas 'AFP Integra': hay que normalizar
+    // los dos lados o el motor no encuentra la tasa y le cobra ONP al afiliado a AFP.
+    const tasa = esAfp ? tasaByAfp.get(normalizarAfp(emp.sistemaPension)) : null;
+    if (esAfp && !tasa) {
+      // Antes esto caía a ONP en silencio. Que se vea.
+      advertencias.push(
+        `${emp.nombre}: no hay tasas cargadas para '${emp.sistemaPension}' en Configuración · AFP. ` +
+          'Se le descontó con tasa de ONP, que no es la suya; carga la AFP y recalcula.',
+      );
+    }
+    const paramMotor = {
+      jornal: Number(param.jornalBase), pctBuc: Number(param.pctBuc), pctDominical: Number(param.pctDominical),
+      pctCompVac: Number(param.pctCompVac), pctCts: Number(param.pctCts), pctGratif: Number(param.pctGratif),
+      pctHe60: Number(param.pctHe60), pctHe100: Number(param.pctHe100), movilidadDia: Number(param.movilidad ?? 0),
+    };
+    const inputMotor = {
+      dias: l.dias, jornadaDominical: l.jornadaDominical, horasExtra60: l.horasExtra60, horasExtra100: l.horasExtra100,
+      aplicaMovilidad: emp.aplicaMovilidad ?? false, bonifAltura: emp.bonifAltura ?? false, bonifAgua: emp.bonifAgua ?? false,
+      numHijos: emp.numHijos ?? 0, escolaridad: l.escolaridad,
+      esAfp, afp: tasa ? { aporte: Number(tasa.pctAporte), comision: Number(tasa.pctComision), seguro: Number(tasa.pctSeguro) } : null,
+      adelanto: l.adelanto, sindical: l.sindical,
+    };
+
+    // Primera pasada sin renta 5ta: da la base de la semana para proyectar el año.
+    const pre = calcularPlanilla(paramMotor, cfg, { ...inputMotor, renta5ta: 0 });
+
+    // Si la contadora teclea un monto manda ella; si no, se calcula.
+    let renta5taSemana = l.renta5ta;
+    if (!(l.renta5ta > 0)) {
+      // Art. 42: si cesa dentro de esta semana, esta es la liquidación final.
+      const cese = emp.fechaCese ? String(emp.fechaCese).slice(0, 10) : null;
+      const ceseEstaSemana = !!cese && cese >= inicioSemana && cese <= finSemana;
+      const ytd = await ytdObrero(emp.id, anioSemana, inicioSemana);
+
+      // Huecos: el acumulado del año sale de las semanas ya calculadas. Si faltan,
+      // la proyección queda corta y se retiene de menos sin que nadie lo vea. A
+      // diferencia de una caída de jornada, esto NO se autocorrige: el ingreso de
+      // esas semanas no está en el sistema, así que nunca entra al acumulado.
+      const semanaIngreso = emp.fechaIngreso && String(emp.fechaIngreso).slice(0, 4) === String(anioSemana)
+        ? semanaDelAnio(String(emp.fechaIngreso).slice(0, 10))
+        : 1;
+      const semanasEsperadas = Math.max(0, nroSemana - semanaIngreso);
+      const semanasFaltantes = semanasEsperadas - (ytd.semanasRegistradas ?? 0);
+      if (semanasFaltantes >= 2) {
+        if ((ytd.semanasRegistradas ?? 0) === 0) sinSemanasPrevias.push(emp.nombre ?? emp.id);
+        else conSemanasFaltantes.push(`${emp.nombre ?? emp.id} (${semanasFaltantes})`);
+      }
+
+      const r5 = retencionSemanal({
+        baseOrdinariaSemana: pre.baseRenta5taOrdinaria,
+        horasExtraSemana: pre.montoHorasExtra,
+        semana: nroSemana,
+        ajusteFinal: ceseEstaSemana,
+        uit: uitSemana,
+        ytd,
+      });
+      renta5taSemana = r5.retencionSemana;
+      if (r5.ajusteFinal) {
+        advertencias.push(
+          `Renta 5ta · ${emp.nombre}: cesa el ${cese}, así que esta semana lleva el AJUSTE FINAL del art. 42: ` +
+            `impuesto del año S/ ${r5.impuestoAnual.toFixed(2)} sobre lo percibido (S/ ${r5.proyeccionAnual.toFixed(2)}), sin proyectar lo que faltaba.`,
+        );
+      }
+      if (r5.excesoRetenido > 0) {
+        advertencias.push(
+          r5.ajusteFinal
+            ? `Renta 5ta · ${emp.nombre}: el ajuste final deja S/ ${r5.excesoRetenido.toFixed(2)} retenidos de más. ` +
+                'Al cesar no hay semanas siguientes contra las que compensar: el art. 42 obliga a devolverlo. No se devuelve solo.'
+            : `Renta 5ta · ${emp.nombre}: se le retuvo S/ ${r5.excesoRetenido.toFixed(2)} de más frente al impuesto del año ` +
+                `(S/ ${r5.impuestoAnual.toFixed(2)}). El art. 42 del Reglamento manda devolverlo o compensarlo; no se descuenta solo.`,
+        );
+      }
+    }
+
+    const calc = calcularPlanilla(paramMotor, cfg, { ...inputMotor, renta5ta: renta5taSemana });
     rows.push({
       semanaId, empleadoId: emp.id, nombre: emp.nombre, categoria: emp.categoria, sistemaPension: emp.sistemaPension,
       jornalUsado: dec(Number(param.jornalBase)), diasTrabajados: l.dias, jornadaDominical: l.jornadaDominical,
@@ -378,8 +452,25 @@ router.post('/planilla-semanas/:id/calcular', async (req, res) => {
       cuentaContable: l.cuentaContable ?? null, cuentaContableOrigen: l.cuentaContable ? 'USUARIO' : null, // WS1
     });
   }
+  // Un aviso por tipo de hueco, no uno por obrero.
+  const listar = (xs: string[], tope = 6) =>
+    xs.length <= tope ? xs.join(', ') : `${xs.slice(0, tope).join(', ')} y ${xs.length - tope} más`;
+  if (sinSemanasPrevias.length) {
+    advertencias.unshift(
+      `Renta 5ta: ${sinSemanasPrevias.length === 1 ? '1 obrero' : `${sinSemanasPrevias.length} obreros`} sin ninguna semana de ` +
+        `${anioSemana} calculada antes de esta (${listar(sinSemanasPrevias)}). El acumulado del año arranca en cero, así que la ` +
+        'retención sale como si el año empezara aquí.',
+    );
+  }
+  if (conSemanasFaltantes.length) {
+    advertencias.unshift(
+      `Renta 5ta: faltan semanas de ${anioSemana} anteriores a esta para ${listar(conSemanasFaltantes)}. ` +
+        'El acumulado del año queda corto y la retención sale baja; cárgalas para que el proyectado cuadre.',
+    );
+  }
+
   if (rows.length) await db.insert(schema.planillaDetalle).values(rows);
-  res.json({ ok: true, calculados: rows.length });
+  res.json({ ok: true, calculados: rows.length, advertencias });
 });
 
 export default router;

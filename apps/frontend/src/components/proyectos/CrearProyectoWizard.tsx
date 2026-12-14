@@ -86,7 +86,11 @@ export function CrearProyectoWizard({ onClose }: Props) {
         if (parsed.adelantos?.materialesPct != null) patch.pctAdelantoMateriales = parsed.adelantos.materialesPct;
         if (parsed.garantias?.fielCumplimientoPct != null) patch.pctFielCumplimiento = parsed.garantias.fielCumplimientoPct;
         if (parsed.penalidades?.topePct != null) patch.pctPenalidadTope = parsed.penalidades.topePct;
-        if (Object.keys(patch).length) { try { await api.proyectos.update(r.proyectoId, patch); } catch { /* no bloquea */ } }
+        // No bloquea la creación, pero tampoco se calla: que el fallo se vea.
+        if (Object.keys(patch).length) {
+          try { await api.proyectos.update(r.proyectoId, patch); }
+          catch (e) { console.error('No se guardaron los datos contractuales del contrato:', (e as Error).message, patch); }
+        }
       }
       // Archivar el contrato PDF al NAS (01_Contrato)
       try { await api.proyectos.uploadContrato(r.proyectoId, contratoFile); } catch { /* best-effort */ }

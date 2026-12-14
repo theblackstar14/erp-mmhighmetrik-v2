@@ -1809,6 +1809,8 @@ function MovModalV2({ proyectos, defaultProyecto, onClose, prefill, onRegistrado
   const [proyectoId, setProyectoId] = useState(defaultProyecto === 'todos' ? '' : defaultProyecto);
   const [tipoGasto, setTipoGasto] = useState('Compra Materiales');
   const [sobrecostoOk, setSobrecostoOk] = useState(false);
+  // Excepción explícita a "el costo directo va a una partida": declararlo gasto general de obra
+  const [ggObra, setGgObra] = useState(false);
   const [glosa, setGlosa] = useState('');
   // F5.4 · prorrateo (solo entrada Gasto: un comprobante repartido chocaría con el dedup de compras)
   const [prorratear, setProrratear] = useState(false);
@@ -2000,6 +2002,13 @@ function MovModalV2({ proyectos, defaultProyecto, onClose, prefill, onRegistrado
     : parseFloat(bi.monto) > 0 && !!bi.cuentaId && aplicOk
       && (entrada === 'bancario' ? !!bi.cuentaDestinoId && bi.cuentaDestinoId !== bi.cuentaId : !!bi.contraparte.trim());
 
+  // ── el costo directo de obra cae en una partida ──
+  // Sin esto el control de costos por partida nace vacío: de 791 compras de PG0001, cero tenían
+  // partida. No aplica si la obra no tiene presupuesto cargado (no habría dónde elegir) ni si la
+  // compra se declara gasto general de obra.
+  const exigePartida = esCompraGasto && !!proyectoId && partidas.length > 0 && !ggObra && !esNC;
+  const lineasSinPartida = exigePartida ? lineasCalc.filter((_, i) => !lineas[i]?.partidaId).length : 0;
+
   // ── un pago tiene que decir QUÉ cancela ──
   // La naturaleza por defecto de un pago mapea a la 639 (otro gasto). Si el pago aplica a
   // documentos, el motor la pisa con la cuenta control (4212) y todo bien; pero si no aplica a
@@ -2021,7 +2030,8 @@ function MovModalV2({ proyectos, defaultProyecto, onClose, prefill, onRegistrado
   const hayEgreso = esCompraGasto ? pagadoNum > 0 && !prorratear : entrada !== 'ingreso';
   const sustentoReq = hayEgreso && !!cuentaSustentoId && esBanco;
   const okTodo = okTodoBase && (!sustentoReq || !!sustento)
-    && pagoDecidido && (restoSinAplicar <= 0.005 || restoOk || !!cuentaContra);
+    && pagoDecidido && (restoSinAplicar <= 0.005 || restoOk || !!cuentaContra)
+    && lineasSinPartida === 0;
   // el movimiento ya se creó y solo falló el adjunto: reenviar duplicaría la caja
   const yaCreado = !!error?.startsWith('Movimiento registrado');
 
@@ -2117,6 +2127,7 @@ function MovModalV2({ proyectos, defaultProyecto, onClose, prefill, onRegistrado
         subtotal: valorVenta, igv, total,
         tipoGasto,
         destino: proyectoId ? 'proyecto' : 'corporativo',
+        ...(proyectoId && ggObra ? { clasificacion: 'GG_OBRA' as const } : {}),
         cuentaContable: lineasCalc[0]?.cuenta || cuentaSug || null,
         cuentaContableOrigen: lineasCalc[0]?.cuenta ? 'USUARIO' : cuentaSug ? 'SUGERIDO' : null,
         periodoContable: doc.periodoContable || null,
@@ -2376,7 +2387,7 @@ function MovModalV2({ proyectos, defaultProyecto, onClose, prefill, onRegistrado
               <SecBox title="Detalle por línea · cuenta contable manual por línea" id="v2-det">
                 <div className="overflow-x-auto rounded-md border border-line">
                   <table className="w-full">
-                    <thead><tr className="border-b border-line bg-bg-sunken">{['Descripción', 'Und.', 'Cant.', 'P. unit.', 'Partida', 'Cuenta', '→INV', 'Importe', ''].map((h, i) => <th key={i} className={cn('px-2 py-1.5 font-mono text-[9.5px] uppercase tracking-wider text-ink-4', i === 2 || i === 3 || i === 7 ? 'text-right' : 'text-left')}>{h}</th>)}</tr></thead>
+                    <thead><tr className="border-b border-line bg-bg-sunken">{['Descripción', 'Und.', 'Cant.', 'P. unit.', exigePartida ? 'Partida *' : 'Partida', 'Cuenta', '→INV', 'Importe', ''].map((h, i) => <th key={i} className={cn('px-2 py-1.5 font-mono text-[9.5px] uppercase tracking-wider text-ink-4', i === 2 || i === 3 || i === 7 ? 'text-right' : 'text-left')}>{h}</th>)}</tr></thead>
                     <tbody>
                       {lineas.map((l, i) => (
                         <tr key={i} className={cn('border-b border-line/40 last:border-0', l.inv && 'bg-amber-500/5')}>
@@ -2385,7 +2396,7 @@ function MovModalV2({ proyectos, defaultProyecto, onClose, prefill, onRegistrado
                           <td className="p-1"><input type="number" step="0.01" className={cn(inputCls, 'h-8 w-16 font-mono text-right')} value={l.cantidad} onChange={(e) => lset(i, { cantidad: e.target.value })} /></td>
                           <td className="p-1"><input type="number" step="0.0001" className={cn(inputCls, 'h-8 w-20 font-mono text-right')} value={l.pu} onChange={(e) => lset(i, { pu: e.target.value })} placeholder="0.00" /></td>
                           <td className="p-1">
-                            <select className={cn(inputCls, 'h-8 max-w-[150px]')} value={l.partidaId} onChange={(e) => lset(i, { partidaId: e.target.value })} disabled={!proyectoId}>
+                            <select className={cn(inputCls, 'h-8 max-w-[150px]', exigePartida && !l.partidaId && 'border-amber-500')} value={l.partidaId} onChange={(e) => lset(i, { partidaId: e.target.value })} disabled={!proyectoId}>
                               <option value="">{proyectoId ? '— partida —' : 'sin obra'}</option>
                               {partidas.map((p) => <option key={p.id} value={p.id}>{p.codigo} · {p.nombre.slice(0, 24)}</option>)}
                             </select>
@@ -2399,6 +2410,19 @@ function MovModalV2({ proyectos, defaultProyecto, onClose, prefill, onRegistrado
                     </tbody>
                   </table>
                 </div>
+                {esCompraGasto && !!proyectoId && partidas.length > 0 && !esNC && (
+                  <div className={cn('rounded-md border p-2.5 text-[11px]', lineasSinPartida > 0 ? 'border-amber-500/60 bg-amber-500/5 text-amber-800 dark:text-amber-300' : 'border-line text-ink-3')}>
+                    {lineasSinPartida > 0
+                      ? <><b>{lineasSinPartida} línea(s) sin partida.</b> El costo directo de obra tiene que caer en una partida del presupuesto, o no aparece en el control de costos.</>
+                      : ggObra
+                        ? 'Gasto general de obra: no va a partidas y no entra al costo directo.'
+                        : 'Cada línea va a su partida del presupuesto.'}
+                    <label className="mt-1 flex items-center gap-1.5 cursor-pointer">
+                      <input type="checkbox" checked={ggObra} onChange={(e) => { setGgObra(e.target.checked); if (e.target.checked) setLineas((ls) => ls.map((l) => ({ ...l, partidaId: '' }))); }} className="rounded border-line" />
+                      <span>Es gasto general de obra (supervisión, oficina de obra…), no corresponde a ninguna partida</span>
+                    </label>
+                  </div>
+                )}
                 <div className="mt-2 flex items-center gap-2">
                   <button type="button" onClick={() => setLineas((ls) => [...ls, { ...lineaVacia }])} className="rounded-md border border-dashed border-line-strong px-2.5 py-1 text-[11px] hover:bg-bg-sunken">+ Agregar línea</button>
                   {lineas.some((l) => l.cuenta) && <button type="button" onClick={() => { const c = lineas.find((l) => l.cuenta)?.cuenta ?? ''; setLineas((ls) => ls.map((l) => ({ ...l, cuenta: l.cuenta || c }))); }} className="rounded-md border border-line px-2.5 py-1 text-[11px] hover:bg-bg-sunken">Aplicar la cuenta a todas</button>}

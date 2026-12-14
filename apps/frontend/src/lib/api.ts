@@ -96,6 +96,11 @@ export const api = {
       req<{ proyecto: Proyecto }>('/api/proyectos', { method: 'POST', body: JSON.stringify(data) }),
     update: (id: string, data: Record<string, unknown>) =>
       req<{ proyecto: Proyecto }>(`/api/proyectos/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+    // Gate · qué falta para que la obra pueda pasar a ejecución
+    listoCheck: (id: string) =>
+      req<{ ok: boolean; bloqueos: Array<{ tipo: string; detalle: string }>; advertencias: Array<{ tipo: string; detalle: string }> }>(
+        `/api/proyectos/${id}/listo-check`,
+      ),
     delete: (id: string) => req(`/api/proyectos/${id}`, { method: 'DELETE' }),
 
     uploadCronograma: async (
@@ -191,9 +196,13 @@ export const api = {
     getCashflow: (id: string) => req<CashflowResponse>(`/api/proyectos/${id}/cashflow`),
     getPartidasCostos: (id: string) =>
       req<{
-        costos: Record<string, { ejecutado: number; comprometido: number }>;
+        // ejecutado = lo VALORIZADO al cliente · costoReal = lo que costó (líneas de compra
+        // etiquetadas con la partida) · comprometido = órdenes abiertas
+        costos: Record<string, { ejecutado: number; comprometido: number; costoReal: number }>;
         ocsPorPartida: Record<string, OcPartidaRef[]>;
         sinPartida: OcPartidaRef[];
+        // lo que NO llegó a ninguna partida · sin esto el costo por partida siempre suma de menos
+        noAsignado: { gastosSinPartida: number; manoObra: number; total: number; costoObra: number; pctAsignado: number };
       }>(`/api/proyectos/${id}/partidas-costos`),
     partidasCostosXlsxUrl: (id: string) => `${API_BASE}/api/proyectos/${id}/partidas-costos/xlsx`,
     setValorizacionEstado: (proyectoId: string, valId: string, estado: string, opts?: { cuentaId?: string; fechaCobro?: string; cuentaContable?: string; comprobante?: { tipo?: string; serie?: string; numero?: string; fecha?: string; fechaVenc?: string; detraccion?: number } }) =>
@@ -380,7 +389,7 @@ export const api = {
     createSemana: (proyectoId: string, data: { fechaInicio: string; fechaFin: string; mes?: string }) => req<{ semana: PlanillaSemana }>(`/api/proyectos/${proyectoId}/planilla-semanas`, { method: 'POST', body: JSON.stringify(data) }),
     deleteSemana: (id: string) => req<{ ok: boolean }>(`/api/planilla-semanas/${id}`, { method: 'DELETE' }),
     getSemana: (id: string) => req<{ semana: PlanillaSemana; detalle: PlanillaDetalle[]; totales: PlanillaTotales }>(`/api/planilla-semanas/${id}`),
-    calcular: (semanaId: string, lineas: PlanillaLinea[]) => req<{ ok: boolean; calculados: number }>(`/api/planilla-semanas/${semanaId}/calcular`, { method: 'POST', body: JSON.stringify({ lineas }) }),
+    calcular: (semanaId: string, lineas: PlanillaLinea[]) => req<{ ok: boolean; calculados: number; advertencias?: string[] }>(`/api/planilla-semanas/${semanaId}/calcular`, { method: 'POST', body: JSON.stringify({ lineas }) }),
   },
 
   // Oficina · rendiciones / viáticos (FIN-5)
@@ -398,7 +407,7 @@ export const api = {
     // Planilla de oficina (empleados administrativos)
     getPlanillaOficina: (mes: string) => req<{ mes: PlanillaOficinaMes | null; detalle: PlanillaOficinaDetalle[] }>(`/api/oficina/planilla?mes=${encodeURIComponent(mes)}`),
     crearPlanillaOficina: (mes: string) => req<{ mes: PlanillaOficinaMes }>(`/api/oficina/planilla`, { method: 'POST', body: JSON.stringify({ mes }) }),
-    calcularPlanillaOficina: (mesId: string) => req<{ mes: PlanillaOficinaMes; detalle: PlanillaOficinaDetalle[] }>(`/api/oficina/planilla/${mesId}/calcular`, { method: 'POST' }),
+    calcularPlanillaOficina: (mesId: string) => req<{ mes: PlanillaOficinaMes; detalle: PlanillaOficinaDetalle[]; advertencias?: string[] }>(`/api/oficina/planilla/${mesId}/calcular`, { method: 'POST' }),
     cerrarPlanillaOficina: (mesId: string, cuentaBancariaId?: string | null) =>
       req<{ mes: PlanillaOficinaMes; asientoId: string; movimientoId: string | null }>(
         `/api/oficina/planilla/${mesId}/cerrar`,

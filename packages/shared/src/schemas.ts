@@ -31,6 +31,30 @@ export const proyectoCreateSchema = z.object({
   pctFielCumplimiento: z.number().min(0).max(1).optional(),
   pctPenalidadDia: z.number().min(0).max(1).optional(),
   pctPenalidadTope: z.number().min(0).max(1).optional(),
+
+  // ── Identificación contractual ──────────────────────────────
+  // Estos campos ya tenían columna en `proyectos` pero no estaban aquí, así que
+  // el wizard los mandaba y zod los descartaba sin avisar: ninguna obra tenía
+  // número de contrato ni fecha de firma. El PATCH ahora es strict para que un
+  // campo que falte en este schema devuelva 400 en vez de perderse en silencio.
+  numeroContrato: z.string().max(80).optional(),
+  numeroProcesoLicitacion: z.string().max(80).optional(),
+  cui: z.string().max(30).optional(),
+  etapa: z.string().max(30).optional(),
+  marcoLegal: z.string().optional(),
+  responsableUserId: z.string().uuid().optional(),
+  diasPlazo: z.number().int().positive().optional(),
+
+  // Fechas del hilo contractual: buena pro → consentimiento → firma → acta de inicio
+  fechaBuenaPro: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  fechaConsentimiento: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  fechaFirmaContrato: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  fechaActaInicio: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+
+  // Retención de garantía y el adelanto por avance, que tampoco tenían entrada
+  pctRetencion: z.number().min(0).max(1).optional(),
+  pctAdelantoAvance: z.number().min(0).max(1).optional(),
+  factorFPenalidad: z.number().positive().optional(),
 });
 export type ProyectoCreate = z.infer<typeof proyectoCreateSchema>;
 

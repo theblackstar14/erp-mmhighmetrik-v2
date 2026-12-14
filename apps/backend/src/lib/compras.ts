@@ -4,7 +4,7 @@
  * Sin líneas se comporta como antes (una línea implícita con los totales de cabecera).
  */
 import { schema } from '@erp/db';
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { calcularDetraccion } from './detraccionCalc.js';
 import { buscarTasaDetraccion } from './detraccionTasa.js';
@@ -70,6 +70,22 @@ export async function registrarCompra(q: DbLike, input: { values: typeof schema.
   }
 
   const lineas = extras.lineas?.length ? calcularLineas(extras.lineas) : [];
+  // El costo directo de una obra tiene que caer en una partida, o el control de costos por
+  // partida nace vacío (pasó: 0 de 791 compras etiquetadas). No aplica a gastos generales de
+  // obra ni a compras corporativas, que no tienen partida en el presupuesto; tampoco a obras
+  // sin presupuesto cargado, donde no habría dónde elegir.
+  if (lineas.length && values.proyectoId && values.clasificacion === 'CD') {
+    const [tienePartidas] = await q.select({ n: sql<number>`count(*)::int` })
+      .from(schema.partidas).where(eq(schema.partidas.proyectoId, values.proyectoId));
+    if (Number(tienePartidas?.n ?? 0) > 0) {
+      const sinPartida = extras.lineas!.filter((l) => !l.partidaId);
+      if (sinPartida.length) {
+        throw new DocumentoError(400,
+          `Costo directo de obra: ${sinPartida.length} línea(s) sin partida (${sinPartida.map((l) => l.descripcion).slice(0, 3).join(', ')}). ` +
+          'Elige la partida de cada línea, o registra la compra como gasto general de obra si no corresponde a ninguna.');
+      }
+    }
+  }
   if (lineas.length) {
     const subtotal = r2(lineas.filter((l) => l.gravada).reduce((s, l) => s + l.valorVenta, 0));
     const exonerado = r2(lineas.filter((l) => !l.gravada).reduce((s, l) => s + l.valorVenta, 0));
