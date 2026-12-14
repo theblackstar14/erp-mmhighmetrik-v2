@@ -247,3 +247,27 @@ que no decidí yo:
    costo ejecutado con contrato en S/ 0.00. El gate solo actúa cuando alguien intenta cambiar el
    estado, así que esas obras se quedan como están. ¿Las regularizamos una por una, cargando lo
    que falta, o las pasamos a ejecución forzadas con un motivo que diga "obra heredada"?
+
+---
+
+## B13 · H.1 · ¿El ERP calcula la planilla obrera o solo la captura? ⬜
+
+Es la pregunta `H.1` de `PREGUNTAS-CIERRE-ALCANCE.md`, que sigue abierta y está marcada como
+bloqueante. La traigo acá porque esta ronda la tocó: los CU-25 a CU-28 hacen que el ERP **calcule**
+la renta de 5.ª del obrero, cuando la posición registrada de Kelly era registrar el resultado de
+su Excel.
+
+Lo que cambió desde que se escribió esa pregunta: mientras el campo fue un número tecleado, se
+tecleó **cero**, y un operario a jornada completa llega a S/ 53 621 al año contra las 7 UIT de
+S/ 37 450. No era una preferencia de método, era una retención que no se hacía.
+
+Se decidió (2026-12-14) **presentarlo como propuesta** y no invertir el default sin su palabra.
+El guion está en la sección 20 del doc de sesión. Lo que hay que cerrar con ella:
+
+- [ ] El ERP calcula y ella ajusta lo que haga falta ← es lo que hay hoy
+- [ ] El ERP propone el número pero no lo aplica hasta que ella lo acepte ← un flag más, se hace
+- [ ] El ERP solo captura: ella teclea el resultado de su Excel ← volver atrás, con el riesgo de
+      que el cero vuelva
+
+Si elige la tercera, hay que decidir qué pasa cuando el campo queda en cero: avisar que ese
+trabajador supera las 7 UIT y no se le está reteniendo, o callar.

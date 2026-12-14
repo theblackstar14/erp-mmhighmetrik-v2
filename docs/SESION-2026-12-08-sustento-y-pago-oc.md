@@ -1376,3 +1376,44 @@ Dos caminos para la sesión, y conviene elegir uno antes y no improvisarlo delan
    hasta que ella lo acepte. Es un flag más, no un motor nuevo.
 
 Lo que no recomiendo es presentarlo como si lo hubiera pedido.
+
+### Decisión · se presenta como propuesta (2026-12-14)
+
+De los dos caminos, se eligió el primero: **el default se queda como está y la renta de 5.ª del
+obrero se presenta como propuesta del sistema, no como hecho consumado.** El producto no cambia;
+cambia cómo se cuenta. Guion para ese tramo de la sesión:
+
+**1. Abrir con su posición, no con el motor.** Literalmente: *"usted nos dijo que prefiere
+calcular en su Excel y registrar el resultado. Eso sigue siendo posible y se lo muestro primero."*
+Si el tramo abre con "ahora el sistema calcula", la conversación arranca en contra.
+
+**2. Mostrar el CU-24 antes que el CU-25.** En `/oficina` → Planilla, teclear un monto en RENTA
+5TA de cualquier fila y volver a calcular toda la planilla: el número tecleado sigue ahí y la
+etiqueta pasa de **Auto** a manual. Ese es el punto que hay que dejar asentado antes de enseñar
+nada más: el sistema propone, ella dispone, y recalcular no le pisa el criterio.
+
+**3. Recién ahí el CU-25.** El argumento no es "el sistema calcula mejor", es el número: mientras
+la renta de 5.ª del obrero fue un campo que alguien teclea, se tecleó **cero**, y un operario a
+jornada completa llega a S/ 53 621 al año contra un umbral de S/ 37 450. Se le estaba dejando de
+retener a gente que debía retener. La propuesta del sistema para ese operario es S/ 23.75 por
+semana.
+
+**4. Enseñar que la propuesta es auditable.** La serie mensual de oficina —S/ 1 649.56 repetido de
+enero a julio— es lo que convence: no es una caja negra que escupe un número distinto cada mes.
+Y el CU-22 muestra que cuando se retiene de más, el sistema lo dice con nombre y monto en vez de
+taparlo.
+
+**5. Cerrar con la pregunta H.1, explícita.** No dejarla implícita en que no protestó:
+
+> ¿Dejamos que el ERP calcule y usted ajusta lo que haga falta, o prefiere que proponga el número
+> pero no lo aplique hasta que usted lo acepte?
+
+La segunda opción es un flag más, no un motor nuevo: si la elige, se hace.
+
+**Lo que conviene tener listo para la objeción previsible.** Va a decir "mi Excel da otro número".
+La respuesta no es defender el motor, es abrir la base: el CU-18 enseña mes a mes de dónde sale la
+cuota, y donde difiera se compara la base de cálculo. Las tres preguntas B8, B9 y B10 de
+`PREGUNTAS-ABIERTAS-2026-12-09.md` son justamente los bordes donde su criterio puede diferir del
+mío —la asignación escolar en la base del obrero, la bonificación como fija o extraordinaria, la
+devolución del exceso—, y llevarlas escritas hace que la diferencia se discuta en vez de
+convertirse en desconfianza.
