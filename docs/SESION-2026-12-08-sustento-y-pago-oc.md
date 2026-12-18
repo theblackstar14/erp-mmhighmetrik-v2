@@ -1417,3 +1417,90 @@ cuota, y donde difiera se compara la base de cálculo. Las tres preguntas B8, B9
 mío —la asignación escolar en la base del obrero, la bonificación como fija o extraordinaria, la
 devolución del exceso—, y llevarlas escritas hace que la diferencia se discuta en vez de
 convertirse en desconfianza.
+
+---
+
+## 21 · Un día en el sistema, por rol
+
+Escrito sobre las pantallas que existen hoy, no sobre las que deberían existir. Los roles son los
+cuatro que trae `seed-rbac.ts`: **admin, contabilidad, logística, inventario**.
+
+### La contadora · rol `contabilidad`
+
+Abre finanzas, contabilidad y oficina en edición; personal solo lectura. No ve logística,
+proyectos ni inventario.
+
+**La mañana es la bandeja.** Finanzas → Resumen. Arriba seis números del mes —ingresos, gastos,
+resultado, por cobrar, por pagar, posición de caja— y debajo **"Requiere acción"**, que es lo que
+de verdad le ordena el día. Hoy en el VPS son cuatro cosas, una urgente:
+
+```
+2 detracciones sin constancia de depósito · S/ 16 707 · el crédito fiscal queda diferido
+2 valorizaciones sin comprobante · sin serie/número el 14.1 sale con placeholder
+1 caja con saldo por rendir · Andrea García S/ 500
+476 líneas de extracto sin conciliar
+```
+
+Cada una con su botón, y los botones **la dejan dentro de Finanzas**: la detracción se completa en
+Compras, el comprobante de la valorización en Ventas. Nunca la mandan a un módulo que su rol no
+abre, que es el error fácil de cometer en una bandeja así.
+
+**El día es capturar.** El botón *Registrar movimiento* es un solo formulario con cinco solapas:
+Compra, Gasto, Pago, Bancario, Ingreso. La factura del proveedor entra por Compra con su
+detracción, y **la cuenta contable la elige ella** — eso fue pedido suyo. El pago entra por Pago:
+si cancela una OC la elige de una lista que ya muestra el saldo de cada una, y al elegirla se
+autocompletan monto, RUC, proveedor y descripción. Si el egreso sale de un banco, el botón no se
+habilita hasta que adjunte el voucher.
+
+**Cada día o cada dos, conciliación.** Sube el extracto, el sistema cruza por número de operación
+—"la llave con la que cuadro el libro caja", palabras suyas— y lo que no cruza se tipifica con un
+motivo. Ninguna línea puede quedar en el limbo.
+
+**El mes.** Oficina → Planilla: crear el mes, calcular, revisar boleta por boleta, pisar lo que
+haga falta, cerrar y que salga el asiento. Después Contabilidad: Diario y Mayor para revisar,
+Cierre con su pre-cierre que avisa qué falta, Libros para los PLE, EEFF, y Sombra para contrastar
+el saldo 104x.
+
+### Logística · rol `logistica`
+
+Logística en edición, inventario en lectura, dashboard en lectura. No ve finanzas ni contabilidad.
+
+Tres pestañas: **Órdenes**, **Aprobar / pagar** y **Proveedores**. El día es corto de describir:
+crear la OC u OS con sus líneas y su obra, mandarla a aprobación, y seguir la bandeja. Al aprobar
+se genera el PDF oficial y se archiva en la carpeta de la obra en el NAS.
+
+Lo que **no** hace: pagar. Aunque la pestaña se llame "Aprobar / pagar", el pago mueve caja y eso
+es de finanzas. En la práctica la bandeja le sirve para ver qué está pendiente de cobro del otro
+lado, no para pagarlo.
+
+### Obra · **no existe como rol**
+
+Proyectos tiene ocho pestañas —Resumen, Partidas, Cronograma, Avance, Financiero, Contractual,
+Equipo y Documentos— y todas describen el trabajo del residente: cargar partidas, mover el
+cronograma, registrar avance, ver el costo contra el presupuesto, llevar los hitos contractuales y
+las garantías, el plantel y los papeles de la obra.
+
+**Pero no hay un rol de obra.** Los cuatro que existen son admin, contabilidad, logística e
+inventario. Hoy Proyectos solo lo abre un admin, es decir alguien con acceso total, incluido
+finanzas y usuarios. Lo mismo Personal → Asistencia, que es el tareo.
+
+Esto importa mucho más ahora: si el costo de mano de obra va a repartirse por tareo, **alguien en
+obra tiene que llenar la partida de cada obrero todos los días**, y esa persona hoy o no tiene
+usuario, o lo tiene con permisos de administrador. Es la primera pieza a resolver antes de tocar
+el tareo.
+
+### Gerencia · rol `admin`
+
+Es el único que cruza módulos: ve el dashboard, entra a Proyectos para mirar el avance y el
+margen por obra, a Finanzas para la posición de caja y la proyección, y es el único que puede
+forzar el paso de una obra a ejecución dejando el motivo auditado, o administrar usuarios y roles.
+
+### Lo que este recorrido deja a la vista
+
+1. **Falta el rol de obra.** Es el hueco más grande, y el cambio a tareo lo vuelve urgente.
+2. **La contadora no puede aprobar órdenes**, y puede que en los hechos sí lo haga. Si es así, se
+   le amplía el rol; es una decisión, no un arreglo.
+3. **Personal es lectura para ella.** Ve la planilla de obreros pero no la calcula, lo que choca
+   con la pregunta H.1 si en la práctica la corre ella.
+4. **Las 476 líneas sin conciliar** son el número más grande de su bandeja y el que se va a notar
+   apenas empiece a cargar extractos a diario.
